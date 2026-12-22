@@ -1,17 +1,11 @@
 import { NextResponse } from "next/server";
 
+import { hashPassword } from "@/lib/credentials";
+import { createOtpRequest, verifyOtpRequest } from "@/lib/customer-otp";
 import { getDb, nowIso } from "@/lib/db";
-import {
-  createOtpRequest,
-  verifyOtpRequest,
-} from "@/lib/customer-otp";
 import { rateLimit, requirePublicApiKey } from "@/lib/public-auth";
-import {
-  createCustomerSession,
-  hashCustomerPassword,
-  normalizePhone,
-} from "@/lib/public-customer-auth";
 import { serializeCustomerAccount } from "@/lib/public-customer-account";
+import { createCustomerSession, normalizePhone } from "@/lib/public-customer-auth";
 
 export const runtime = "nodejs";
 
@@ -20,105 +14,67 @@ export async function POST(request: Request) {
   if (authError) {
     return NextResponse.json({ error: authError.message }, { status: authError.status });
   }
-  const rateError = await rateLimit();
+  const rateError = await rateLimit("register");
   if (rateError) {
     return NextResponse.json({ error: rateError.message }, { status: rateError.status });
   }
 
   const body = await request.json().catch(() => null);
-  const fullName = body?.fullName?.toString().trim() ?? "";
   const phone = normalizePhone(body?.phone);
-  const password = body?.password?.toString() ?? "";
-  const otp = body?.otp?.toString().replace(/\D/g, "") ?? "";
-  const requestToken = body?.requestToken?.toString().trim() ?? "";
-
-  if (!fullName || !phone || password.trim().length < 4) {
-    return NextResponse.json(
-      { error: "Укажите имя, телефон и пароль" },
-      { status: 400 }
-    );
-  }
+  const otp = String(body?.otp ?? "").trim();
+  const requestToken = String(body?.requestToken ?? "").trim();
+  if (!phone) return NextResponse.json({ error: "Укажите телефон" }, { status: 400 });
 
   const db = getDb();
-  const now = nowIso();
-  const existing = db
-    .prepare(
-      `SELECT id, password_hash
-       FROM customers
-       WHERE phone = ?
-       LIMIT 1`
-    )
-    .get(phone) as { id: number; password_hash: string } | undefined;
-
-  let customerId = existing?.id ?? 0;
-  const passwordHash = hashCustomerPassword(password.trim());
-
-  if (existing?.password_hash) {
-    return NextResponse.json(
-      { error: "Аккаунт с таким номером уже существует" },
-      { status: 409 }
-    );
-  }
-
-  if (!otp) {
+  if (!requestToken && !otp) {
+    const fullName = String(body?.fullName ?? "").trim();
+    const password = typeof body?.password === "string" ? body.password.trim() : "";
+    if (!fullName || password.length < 4) {
+      return NextResponse.json({ error: "Укажите имя, телефон и пароль" }, { status: 400 });
+    }
+    const existing = db.prepare(
+      "SELECT id FROM customers WHERE phone = ? AND (password_hash != '' OR is_active != 1)"
+    ).get(phone);
+    if (existing) {
+      return NextResponse.json({ error: "Номер недоступен для регистрации" }, { status: 409 });
+    }
     try {
-      const otpRequest = await createOtpRequest({
-        purpose: "register",
-        phone,
-        payload: {
-          fullName,
-          passwordHash,
-        },
+      const challenge = await createOtpRequest({
+        purpose: "register", phone, payload: { fullName, passwordHash: hashPassword(password) },
       });
-      return NextResponse.json({
-        ok: true,
-        requiresOtp: true,
-        requestToken: otpRequest.requestToken,
-        expiresInSeconds: otpRequest.expiresInSeconds,
-        phone,
-      });
-    } catch (error) {
-      return NextResponse.json(
-        { error: error instanceof Error ? error.message : "Не удалось отправить SMS" },
-        { status: 400 }
-      );
+      return NextResponse.json({ ok: true, requiresOtp: true, ...challenge, phone });
+    } catch {
+      return NextResponse.json({ error: "Не удалось отправить SMS" }, { status: 400 });
     }
   }
 
-  let resolvedPasswordHash = passwordHash;
-  const verified = verifyOtpRequest({
-    requestToken,
-    purpose: "register",
-    otp,
-  });
-  if (!verified.ok) {
-    return NextResponse.json({ error: verified.error }, { status: verified.status });
+  if (!requestToken || !/^\d{6}$/.test(otp)) {
+    return NextResponse.json({ error: "Укажите код и идентификатор запроса" }, { status: 400 });
   }
-  resolvedPasswordHash =
-    verified.payload.passwordHash?.toString() || resolvedPasswordHash;
-
-  if (existing) {
-    db.prepare(
-      `UPDATE customers
-       SET full_name = ?, password_hash = ?, is_active = 1, updated_at = ?
-       WHERE id = ?`
-    ).run(fullName, resolvedPasswordHash, now, existing.id);
-    customerId = existing.id;
-  } else {
-    const result = db
-      .prepare(
-        `INSERT INTO customers
-         (full_name, phone, email, password_hash, notes, bonus_balance, total_spent, total_orders, is_active, created_at, updated_at)
-         VALUES (?, ?, '', ?, '', 0, 0, 0, 1, ?, ?)`
-      )
-      .run(fullName, phone, resolvedPasswordHash, now, now);
-    customerId = Number(result.lastInsertRowid);
-  }
-
-  const token = createCustomerSession(customerId);
-  return NextResponse.json({
-    ok: true,
-    token,
-    account: serializeCustomerAccount(customerId),
-  });
+  return db.transaction(() => {
+    const verified = verifyOtpRequest({ requestToken, purpose: "register", phone, otp });
+    if (!verified.ok) {
+      return NextResponse.json({ error: verified.error }, { status: verified.status });
+    }
+    const { fullName, passwordHash } = verified.payload;
+    if (typeof fullName !== "string" || !fullName || typeof passwordHash !== "string" || !passwordHash) {
+      return NextResponse.json({ error: "Повторите регистрацию" }, { status: 400 });
+    }
+    // Only an active guest may become a registered customer. Never replace an existing login.
+    const now = nowIso();
+    const customer = db.prepare(
+      `INSERT INTO customers (full_name, phone, password_hash, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(phone) DO UPDATE SET
+         full_name = excluded.full_name, password_hash = excluded.password_hash,
+         updated_at = excluded.updated_at
+       WHERE customers.password_hash = '' AND customers.is_active = 1
+       RETURNING id`
+    ).get(fullName, verified.phone, passwordHash, now, now) as { id: number } | undefined;
+    if (!customer) {
+      return NextResponse.json({ error: "Номер недоступен для регистрации" }, { status: 409 });
+    }
+    const token = createCustomerSession(customer.id);
+    return NextResponse.json({ ok: true, token, account: serializeCustomerAccount(customer.id) });
+  }).immediate();
 }

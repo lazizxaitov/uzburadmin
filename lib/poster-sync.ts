@@ -1,4 +1,6 @@
+import { importSummary } from "@/lib/staff-labels";
 import "server-only";
+import { imageOverrideSql, importCopy } from "./product-overrides";
 
 import { fetchPosterCategories, fetchPosterProducts } from "@/lib/poster";
 import { getDb, nowIso } from "@/lib/db";
@@ -275,7 +277,7 @@ function deactivateMissingPosterRows(
   const db = getDb();
   if (activePosterIds.length === 0) {
     db.prepare(
-      `UPDATE ${table} SET is_active = 0, updated_at = ? WHERE synced_from_poster = 1`
+      `UPDATE ${table} SET source_active = 0, is_active = 0, updated_at = ? WHERE synced_from_poster = 1`
     ).run(now);
     return;
   }
@@ -283,7 +285,7 @@ function deactivateMissingPosterRows(
   const placeholders = activePosterIds.map(() => "?").join(", ");
   db.prepare(
     `UPDATE ${table}
-     SET is_active = 0, updated_at = ?
+     SET source_active = 0, is_active = 0, updated_at = ?
      WHERE synced_from_poster = 1 AND poster_id NOT IN (${placeholders})`
   ).run(now, ...activePosterIds);
 }
@@ -310,15 +312,16 @@ export async function runPosterSync(): Promise<PosterSyncResult> {
 
         const upsertCategory = db.prepare(`
           INSERT INTO categories (
-            poster_id, name_ru, name_uz, slug, image_url, sort_order, is_active, synced_from_poster, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            poster_id, name_ru, name_uz, slug, image_url, sort_order, source_active, is_active, synced_from_poster, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
           ON CONFLICT(poster_id) DO UPDATE SET
             name_ru = excluded.name_ru,
             name_uz = excluded.name_uz,
             slug = excluded.slug,
             image_url = COALESCE(NULLIF(excluded.image_url, ''), categories.image_url),
             sort_order = excluded.sort_order,
-            is_active = excluded.is_active,
+            source_active = excluded.source_active,
+            is_active = excluded.source_active AND NOT categories.admin_hidden,
             synced_from_poster = 1,
             updated_at = excluded.updated_at
         `);
@@ -337,6 +340,7 @@ export async function runPosterSync(): Promise<PosterSyncResult> {
           if (!nameRu && !nameUz) continue;
 
           importedPosterIds.push(posterId);
+          const available = Number(toNumber(raw.category_hidden ?? raw.hidden, 0) !== 1);
           upsertCategory.run(
             posterId,
             nameRu || nameUz,
@@ -344,7 +348,7 @@ export async function runPosterSync(): Promise<PosterSyncResult> {
             `${slugify(nameRu || nameUz)}-${posterId}`,
             extractProductImages(raw)[0] || null,
             toNumber(raw.sort_order ?? raw.sortOrder ?? raw.pos, 0),
-            toNumber(raw.category_hidden ?? raw.hidden, 0) === 1 ? 0 : 1,
+            available, available,
             now,
             now,
           );
@@ -363,25 +367,31 @@ export async function runPosterSync(): Promise<PosterSyncResult> {
           INSERT INTO products (
             poster_id, category_id, title_ru, title_uz, description_title_ru, description_title_uz,
             description_text_ru, description_text_uz, price, price_text_ru, price_text_uz,
-            pricing_mode, stock, is_active, synced_from_poster, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            pricing_mode, stock, source_active, is_active, synced_from_poster, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
           ON CONFLICT(poster_id) DO UPDATE SET
             category_id = excluded.category_id,
-            title_ru = excluded.title_ru,
-            title_uz = excluded.title_uz,
-            description_title_ru = excluded.description_title_ru,
-            description_title_uz = excluded.description_title_uz,
-            description_text_ru = excluded.description_text_ru,
-            description_text_uz = excluded.description_text_uz,
+            title_ru = ${importCopy("title_ru")},
+            title_uz = ${importCopy("title_uz")},
+            description_title_ru = ${importCopy("description_title_ru")},
+            description_title_uz = ${importCopy("description_title_uz")},
+            description_text_ru = ${importCopy("description_text_ru")},
+            description_text_uz = ${importCopy("description_text_uz")},
             price = excluded.price,
             price_text_ru = excluded.price_text_ru,
             price_text_uz = excluded.price_text_uz,
             pricing_mode = excluded.pricing_mode,
-            stock = excluded.stock,
-            is_active = excluded.is_active,
+            -- A repeated menu response can predate an open local order. Accept
+            -- lower availability immediately, defer increases until settlement.
+            stock = CASE WHEN EXISTS (
+              SELECT 1 FROM stock_reservations WHERE product_id = products.id
+            ) THEN MIN(products.stock, excluded.stock) ELSE excluded.stock END,
+            source_active = excluded.source_active,
+            is_active = excluded.source_active AND NOT products.admin_hidden,
             synced_from_poster = 1,
             updated_at = excluded.updated_at
         `);
+        const imageOverride = db.prepare(imageOverrideSql);
         const clearImages = db.prepare("DELETE FROM product_images WHERE product_id = ?");
         const insertImage = db.prepare(
           "INSERT INTO product_images (product_id, url, sort_order) VALUES (?, ?, ?)"
@@ -420,6 +430,7 @@ export async function runPosterSync(): Promise<PosterSyncResult> {
           const portionOptions = extractPortionOptions(raw);
           const pricingMode = portionOptions.length > 0 ? "portion" : "quantity";
 
+          const available = Number(toNumber(raw.hidden ?? raw.product_hidden, 0) !== 1);
           upsertProduct.run(
             posterId,
             categoryRow?.id ?? null,
@@ -434,13 +445,13 @@ export async function runPosterSync(): Promise<PosterSyncResult> {
             null,
             pricingMode,
             toNumber(raw.out ?? raw.stock ?? 0),
-            toNumber(raw.hidden ?? raw.product_hidden, 0) === 1 ? 0 : 1,
+            available, available,
             now,
             now,
           );
 
           const productRow = findProduct.get(posterId) as { id: number };
-          if (poster.import_images === 1) {
+          if (poster.import_images === 1 && !imageOverride.get(productRow.id)) {
             clearImages.run(productRow.id);
             extractProductImages(raw).forEach((url, index) => {
               insertImage.run(productRow.id, url, index);
@@ -469,7 +480,7 @@ export async function runPosterSync(): Promise<PosterSyncResult> {
         WHERE id = 1
       `).run(
         now,
-        `Imported ${importedCategories} categories and ${importedProducts} products`,
+        importSummary(importedCategories, importedProducts),
         now,
       );
 
@@ -482,7 +493,7 @@ export async function runPosterSync(): Promise<PosterSyncResult> {
       const message = error instanceof Error ? error.message : "Poster sync failed";
       db.prepare(`
         UPDATE poster_settings
-        SET is_connected = 0, last_sync_status = 'Sync failed', last_sync_error = ?, updated_at = ?
+        SET is_connected = 0, last_sync_status = 'Ошибка синхронизации', last_sync_error = ?, updated_at = ?
         WHERE id = 1
       `).run(message, nowIso());
       throw error;

@@ -47,9 +47,15 @@ export async function POST(request: Request) {
       extraId,
       transactionData,
     });
-    return NextResponse.json({ ok: true, result });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Ошибка оплаты";
-    return NextResponse.json({ error: message }, { status: 400 });
+    return NextResponse.json({
+      ok: true,
+      result: {
+        session: result.session,
+        transactionId: result.transactionId,
+        otpSentPhone: result.otpSentPhone,
+      },
+    });
+  } catch {
+    return NextResponse.json({ error: "Ошибка оплаты" }, { status: 400 });
   }
 }

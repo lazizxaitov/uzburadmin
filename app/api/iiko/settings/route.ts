@@ -10,7 +10,13 @@ export async function GET() {
   if (!(await getSession())) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
-  const item = getDb().prepare("SELECT * FROM iiko_settings WHERE id = 1").get();
+  const item = getDb().prepare(`
+    SELECT id, base_url, app_id, organization_id, terminal_group_id,
+           order_type_id, payment_type_id, payment_type_kind, import_categories, import_products,
+           import_images, auto_sync_enabled, auto_sync_interval_minutes, send_orders_to_iiko,
+           menu_revision, is_connected, last_sync_at, last_sync_status, last_sync_error, updated_at
+    FROM iiko_settings WHERE id = 1
+  `).get();
   return NextResponse.json({ item });
 }
 
@@ -19,20 +25,25 @@ export async function PUT(request: Request) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
   const body = await request.json().catch(() => null);
-  getDb().prepare(`
+  const baseUrl = body?.baseUrl?.toString().trim() || null;
+  const clientSecret = body?.clientSecret?.toString().trim() || "";
+  const apiLogin = body?.apiKey?.toString().trim() || body?.apiLogin?.toString().trim() || "";
+  const result = getDb().prepare(`
     UPDATE iiko_settings SET
-      base_url = ?, app_id = ?, client_secret = ?, api_login = ?,
+      base_url = COALESCE(?, base_url), app_id = ?, client_secret = COALESCE(NULLIF(?, ''), client_secret),
+      api_login = COALESCE(NULLIF(?, ''), api_login),
       organization_id = ?, terminal_group_id = ?,
       order_type_id = ?, payment_type_id = ?, payment_type_kind = ?,
       import_categories = ?, import_products = ?, import_images = ?,
       auto_sync_enabled = ?, auto_sync_interval_minutes = ?,
       send_orders_to_iiko = ?, updated_at = ?
-    WHERE id = 1
+    WHERE id = 1 AND (base_url = COALESCE(?, base_url)
+      OR ((client_secret = '' OR ?) AND (api_login = '' OR ?)))
   `).run(
-    body?.baseUrl?.toString().trim() || "https://api-ru.iiko.services",
+    baseUrl,
     body?.appId?.toString().trim() || "",
-    body?.clientSecret?.toString().trim() || "",
-    body?.apiKey?.toString().trim() || body?.apiLogin?.toString().trim() || "",
+    clientSecret,
+    apiLogin,
     body?.organizationId?.toString().trim() || "",
     body?.terminalGroupId?.toString().trim() || "",
     body?.orderTypeId?.toString().trim() || "",
@@ -45,7 +56,13 @@ export async function PUT(request: Request) {
     Math.max(1, Number(body?.autoSyncIntervalMinutes ?? 30) || 30),
     body?.sendOrdersToIiko === true ? 1 : 0,
     nowIso(),
+    baseUrl,
+    clientSecret ? 1 : 0,
+    apiLogin ? 1 : 0,
   );
+  if (!result.changes) {
+    return NextResponse.json({ error: "При смене адреса iiko укажите ключи заново" }, { status: 400 });
+  }
   return NextResponse.json({ ok: true });
 }
 

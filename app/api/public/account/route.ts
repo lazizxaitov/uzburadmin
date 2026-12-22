@@ -7,7 +7,6 @@ import { serializeCustomerAccount } from "@/lib/public-customer-account";
 import {
   normalizePhone,
   requireCustomerSession,
-  revokeCustomerSession,
 } from "@/lib/public-customer-auth";
 
 export const runtime = "nodejs";
@@ -96,11 +95,33 @@ export async function DELETE(request: Request) {
     return NextResponse.json({ error: rateError.message }, { status: rateError.status });
   }
 
-  const session = requireCustomerSession(request);
-  if (!session) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
+  // Legacy clients also sent a bare DELETE to discard an unexpected login token.
+  const body = await request.json().catch(() => null);
+  const db = getDb();
+  return db.transaction(() => {
+    const session = requireCustomerSession(request);
+    if (!session) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+    if (body?.confirmDeletion !== true) {
+      return NextResponse.json({ error: "Подтвердите удаление аккаунта" }, { status: 400 });
+    }
+    const { phone, customer_id: id } = session;
+    if (db.prepare(`SELECT 1 FROM orders WHERE customer_phone = ?
+      AND status NOT IN ('delivered', 'canceled', 'cancelled') LIMIT 1`).get(phone)) {
+      return NextResponse.json({ error: "Есть активные заказы" }, { status: 409 });
+    }
 
-  revokeCustomerSession(session.token);
-  return NextResponse.json({ ok: true });
+    // Account history is linked by phone. A later registration must not inherit
+    // purchases, addresses or rewards. Retain sale lines, totals and receipts.
+    db.prepare(`UPDATE orders SET customer_name = '', customer_phone = '', address_text = '',
+      updated_at = ? WHERE customer_phone = ?`).run(nowIso(), phone);
+    db.prepare(`UPDATE cash_checkouts SET response = json_set(response,
+      '$.order.customerPhone', '', '$.order.addressText', '')
+      WHERE json_valid(response) AND json_extract(response, '$.order.customerPhone') = ?`).run(phone);
+    db.prepare("DELETE FROM customer_otp_requests WHERE phone = ?").run(phone);
+    // Foreign keys cascade to all sessions, saved addresses and personal bonuses.
+    db.prepare("DELETE FROM customers WHERE id = ?").run(id);
+    return NextResponse.json({ ok: true, deleted: true });
+  }).immediate();
 }

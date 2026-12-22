@@ -1,5 +1,6 @@
 "use client";
 
+import { statusLabels } from "@/lib/staff-labels";
 import { useEffect, useMemo, useState } from "react";
 
 import {
@@ -27,6 +28,8 @@ type Customer = {
 type CustomerOrder = {
   id: number;
   external_id: string | null;
+  payment_method: string;
+  payment_status: string;
   status: string;
   total: number;
   delivery_fee: number;
@@ -156,9 +159,16 @@ export default function CustomersPage() {
     setModalOpen(true);
   };
 
-  const remove = async (id: number) => {
-    await fetch(`/api/customers/${id}`, { method: "DELETE" });
-    load();
+  const remove = async (id: number, label: string) => {
+    if (!window.confirm(`Удалить клиента «${label || "#" + id}»? Это действие нельзя отменить.`)) return;
+    setError(null);
+    try {
+      const response = await fetch(`/api/customers/${id}`, { method: "DELETE" });
+      if (!response.ok) throw new Error();
+      await load();
+    } catch {
+      setError("Не удалось удалить клиента. Обновите список и повторите попытку.");
+    }
   };
 
   const openHistory = async (item: Customer) => {
@@ -241,7 +251,7 @@ export default function CustomersPage() {
               <div className="flex flex-wrap gap-2">
                 <GhostButton onClick={() => openHistory(item)}>Заказы</GhostButton>
                 <GhostButton onClick={() => startEdit(item)}>Редактировать</GhostButton>
-                <GhostButton onClick={() => remove(item.id)}>Удалить</GhostButton>
+                <GhostButton onClick={() => remove(item.id, item.full_name)}>Удалить</GhostButton>
               </div>
             </Card>
           ))
@@ -396,7 +406,10 @@ export default function CustomersPage() {
                   </div>
                   <div className="text-right">
                     <p className="font-bold text-[var(--ink)]">{formatMoney(order.total)}</p>
-                    <p className="text-xs text-[var(--muted)]">{order.status}</p>
+                    <p className="text-xs text-[var(--muted)]">{statusLabels[order.status] ?? "Неизвестный статус"}</p>
+                    {order.payment_method === "cash" && (
+                      <p className="text-xs text-[var(--muted)]">Наличные · {order.payment_status === "paid" ? "приняты" : "не подтверждены"}</p>
+                    )}
                   </div>
                 </div>
                 {order.address_text ? (
@@ -464,6 +477,7 @@ function formatDate(value: string) {
     day: "2-digit",
     month: "2-digit",
     year: "numeric",
+    timeZone: "Asia/Tashkent",
     hour: "2-digit",
     minute: "2-digit",
   }).format(date);

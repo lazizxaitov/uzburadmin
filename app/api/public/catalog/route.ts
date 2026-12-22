@@ -5,7 +5,10 @@ import { maybeAutoSyncPoster } from "@/lib/poster-sync";
 import { maybeAutoSyncIiko } from "@/lib/iiko-sync";
 import { loadModifierGroups, modifierPriceForSize } from "@/lib/product-modifiers";
 import { rateLimit, requirePublicApiKey } from "@/lib/public-auth";
+import { getPublicSettings } from "@/lib/public-settings";
 import { resolvePublicUrl } from "@/lib/public-url";
+
+import { CATALOG_HEADERS, CATEGORY_ORDER, CATEGORY_FIELDS, PRODUCT_FIELDS, VISIBLE_PRODUCT, publicBanners } from "@/lib/catalog-visibility";
 
 export const runtime = "nodejs";
 
@@ -21,26 +24,22 @@ export async function GET() {
   await Promise.all([maybeAutoSyncPoster(), maybeAutoSyncIiko()]);
 
   const db = getDb();
-  const settings = db.prepare("SELECT * FROM settings WHERE id = 1").get() as
-    | Record<string, unknown>
-    | undefined;
-  const banners = db
-    .prepare("SELECT * FROM banners WHERE is_active = 1 ORDER BY sort_order ASC, created_at DESC")
-    .all() as Array<Record<string, unknown>>;
+  const settings = await getPublicSettings();
+  const banners = publicBanners();
   const categories = db.prepare(`
-    SELECT c.*, COUNT(p.id) AS product_count
+    SELECT ${CATEGORY_FIELDS}, COUNT(p.id) AS product_count
     FROM categories c
     LEFT JOIN products p ON p.category_id = c.id AND p.is_active = 1
     WHERE c.is_active = 1
     GROUP BY c.id
-    ORDER BY product_count DESC, c.sort_order ASC, c.created_at DESC
+    ORDER BY ${CATEGORY_ORDER}
   `).all() as Array<Record<string, unknown>>;
   const products = db.prepare(
     `
-      SELECT p.*, c.name_ru as category_name_ru, c.name_uz as category_name_uz
+      SELECT ${PRODUCT_FIELDS}, c.name_ru as category_name_ru, c.name_uz as category_name_uz
       FROM products p
       LEFT JOIN categories c ON c.id = p.category_id
-      WHERE p.is_active = 1 AND (p.category_id IS NULL OR c.is_active = 1)
+      WHERE ${VISIBLE_PRODUCT}
       ORDER BY p.is_popular DESC, p.created_at DESC
     `
   ).all() as Array<Record<string, unknown>>;
@@ -111,15 +110,7 @@ export async function GET() {
   const resolvedSettings = settings
     ? {
         ...settings,
-        splash_image_url: await resolvePublicUrl(
-          typeof settings.splash_image_url === "string" ? settings.splash_image_url : "",
-        ),
-        payme_qr_image_url: await resolvePublicUrl(
-          typeof settings.payme_qr_image_url === "string" ? settings.payme_qr_image_url : "",
-        ),
-        click_qr_image_url: await resolvePublicUrl(
-          typeof settings.click_qr_image_url === "string" ? settings.click_qr_image_url : "",
-        ),
+        splash_image_url: await resolvePublicUrl(settings.splash_image_url),
       }
     : settings;
 
@@ -155,5 +146,5 @@ export async function GET() {
     banners: resolvedBanners,
     categories: resolvedCategories,
     products: resolvedProducts,
-  });
+  }, { headers: CATALOG_HEADERS });
 }

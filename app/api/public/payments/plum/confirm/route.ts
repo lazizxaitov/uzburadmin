@@ -2,7 +2,8 @@ import { NextResponse } from "next/server";
 
 import { sendOrderToPoster } from "@/lib/poster-orders";
 import { sendOrderToIiko } from "@/lib/iiko-orders";
-import { createPublicOrder, preparePublicOrder } from "@/lib/public-orders";
+import { settleStock } from "@/lib/order-stock";
+import { createPublicOrder, reservePublicOrder } from "@/lib/public-orders";
 import { plumConfirmPayment } from "@/lib/plum";
 import { rateLimit, requirePublicApiKey } from "@/lib/public-auth";
 
@@ -33,13 +34,15 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Некорректный код подтверждения" }, { status: 400 });
   }
 
-  const prepared = preparePublicOrder(body);
+  const prepared = reservePublicOrder(body);
   if (!prepared.ok) {
     return NextResponse.json({ error: prepared.error }, { status: prepared.status });
   }
 
+  let confirmed = false;
   try {
     const payment = await plumConfirmPayment({ session, otp });
+    confirmed = true;
     const orderPayload = {
       ...prepared.value,
       payment: {
@@ -70,13 +73,21 @@ export async function POST(request: Request) {
     });
     return NextResponse.json({
       ok: true,
-      payment,
+      payment: {
+        transactionId: payment.transactionId,
+        status: payment.status,
+        amount: payment.amount,
+        commission: payment.commission,
+        totalAmount: payment.totalAmount,
+        date: payment.date,
+      },
       order,
-      posterSync,
-      iikoSync,
+      posterSync: { ok: posterSync.ok, status: posterSync.status },
+      iikoSync: { ok: iikoSync.ok, status: iikoSync.status },
     });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Ошибка подтверждения оплаты";
-    return NextResponse.json({ error: message }, { status: 400 });
+  } catch {
+    // A successful charge requires reconciliation even if a later step failed.
+    if (!confirmed) settleStock(prepared.value.externalId, "canceled");
+    return NextResponse.json({ error: "Ошибка подтверждения оплаты" }, { status: 400 });
   }
 }

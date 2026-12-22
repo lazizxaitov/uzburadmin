@@ -1,3 +1,4 @@
+import { STOCK_TRACKED, VISIBLE_PRODUCT } from "./catalog-visibility";
 import { getDb, nowIso } from "@/lib/db";
 import {
   branchHoursText,
@@ -53,6 +54,7 @@ export type PreparedOrder = {
   normalizedItems: Array<{
     productId: number;
     title: string;
+    titleUz: string;
     price: number;
     quantity: number;
     total: number;
@@ -103,11 +105,28 @@ function buildAddressText(address: AddressInput | null | undefined) {
 
 function buildExternalId() {
   const stamp = new Date().toISOString().replace(/\D/g, "").slice(0, 14);
-  const random = Math.floor(Math.random() * 900 + 100);
-  return `UZB-${stamp}-${random}`;
+  // Allocate before awaiting POS calls, including concurrent standalone workers.
+  const db = getDb();
+  const next = db.prepare(`
+    INSERT INTO order_number_counter (singleton, stamp, suffix) VALUES (1, ?, ?)
+    ON CONFLICT(singleton) DO UPDATE SET stamp = excluded.stamp,
+      suffix = CASE WHEN stamp = excluded.stamp THEN suffix + 1 ELSE excluded.suffix END
+    RETURNING suffix
+  `).pluck();
+  const used = db.prepare("SELECT 1 FROM orders WHERE external_id = ?");
+  let id: string;
+  do {
+    id = `UZB-${stamp}-${next.get(stamp, Math.floor(Math.random() * 900) + 100)}`;
+  } while (used.get(id));
+  return id;
 }
 
-export function preparePublicOrder(body: unknown):
+export function reservePublicOrder(body: unknown) {
+  // Lock before reading the counts. Never hold a SQLite lock over a POS or payment call.
+  return getDb().transaction(() => prepareAndReserve(body)).immediate();
+}
+
+function prepareAndReserve(body: unknown):
   | { ok: true; value: PreparedOrder }
   | { ok: false; status: number; error: string } {
   const payload = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
@@ -118,15 +137,20 @@ export function preparePublicOrder(body: unknown):
   const isDelivery = orderType === "delivery";
   // Для самовывоза и «на месте» адрес клиента не нужен.
   const address = isDelivery ? (payload.address ?? null) as AddressInput | null : null;
-  const payment = (payload.payment ?? {}) as PaymentInput;
+  const input = (payload.payment ?? {}) as PaymentInput;
+  // A public order cannot attest that the cashier received cash.
+  const payment: PaymentInput = !input.method?.toString().trim() ||
+    input.method.toString().trim().toLowerCase() === "cash"
+    ? { method: "cash", status: "pending" }
+    : input;
   const itemsRaw: unknown[] = Array.isArray(payload.items) ? payload.items : [];
 
   const items = itemsRaw
     .map((item: unknown): OrderItemInput | null => {
       const record = item && typeof item === "object" ? (item as Record<string, unknown>) : null;
       const productId = toPositiveInt(record?.productId);
-      const quantity = toPositiveInt(record?.quantity);
-      if (!productId || !quantity) return null;
+      const quantity = Number(record?.quantity);
+      if (!productId || !Number.isSafeInteger(quantity) || quantity < 1) return null;
       const modifiers = (Array.isArray(record?.modifiers) ? record.modifiers : [])
         .map((entry: unknown) => {
           const modifier = entry && typeof entry === "object" ? entry as Record<string, unknown> : {};
@@ -137,7 +161,7 @@ export function preparePublicOrder(body: unknown):
     })
     .filter((item: OrderItemInput | null): item is OrderItemInput => item !== null);
 
-  if (!items.length) {
+  if (!items.length || items.length !== itemsRaw.length) {
     return { ok: false, status: 400, error: "Добавьте товары в заказ" };
   }
 
@@ -188,13 +212,17 @@ export function preparePublicOrder(body: unknown):
 
   const productIds = [...new Set(items.map((item: OrderItemInput) => item.productId))];
   const products = db.prepare(`
-    SELECT id, title_ru, price, is_active
-    FROM products
-    WHERE id IN (${productIds.map(() => "?").join(",")})
+    SELECT p.id, p.title_ru, p.title_uz, p.price, p.stock, ${STOCK_TRACKED} AS stock_tracked,
+      (${VISIBLE_PRODUCT}) AS is_active
+    FROM products p LEFT JOIN categories c ON c.id = p.category_id
+    WHERE p.id IN (${productIds.map(() => "?").join(",")})
   `).all(...productIds) as Array<{
     id: number;
     title_ru: string;
+    title_uz: string;
     price: number;
+    stock: number;
+    stock_tracked: number;
     is_active: number;
   }>;
 
@@ -208,14 +236,26 @@ export function preparePublicOrder(body: unknown):
     return { ok: false, status: 400, error: "Один из товаров сейчас недоступен" };
   }
 
+  const quantities = new Map<number, number>();
+  for (const item of items) {
+    const product = productsById.get(item.productId)!;
+    if (!product.stock_tracked) continue;
+    const total = (quantities.get(product.id) ?? 0) + item.quantity;
+    if (!Number.isSafeInteger(total) || total > product.stock) {
+      return { ok: false, status: 409, error: "Недостаточно товара на складе" };
+    }
+    quantities.set(product.id, total);
+  }
+
   const portionRows = db.prepare(`
-    SELECT id, product_id, label_ru, price, iiko_size_id
+    SELECT id, product_id, label_ru, label_uz, price, iiko_size_id
     FROM portion_options
     WHERE product_id IN (${productIds.map(() => "?").join(",")})
   `).all(...productIds) as Array<{
     id: number;
     product_id: number;
     label_ru: string;
+    label_uz: string;
     price: number;
     iiko_size_id: string;
   }>;
@@ -226,6 +266,7 @@ export function preparePublicOrder(body: unknown):
     const product = productsById.get(item.productId)!;
     let price = Number(product.price ?? 0);
     const titleParts: string[] = [];
+    const titlePartsUz: string[] = [];
     const options: OrderItemOptions = { portion: null, modifiers: [] };
 
     // Порция (размер). Старые версии приложения не присылают portionId — тогда базовая цена.
@@ -238,6 +279,7 @@ export function preparePublicOrder(body: unknown):
       }
       price = Number(portion.price ?? 0);
       titleParts.push(portion.label_ru);
+      titlePartsUz.push(portion.label_uz?.trim() || portion.label_ru);
       options.portion = {
         id: portion.id,
         label: portion.label_ru,
@@ -280,7 +322,9 @@ export function preparePublicOrder(body: unknown):
           iikoId: option.iiko_id,
           iikoGroupId: group.iiko_group_id,
         });
-        titleParts.push(qty > 1 ? `${option.name_ru} ×${qty}` : option.name_ru);
+        const suffix = qty > 1 ? ` ×${qty}` : "";
+        titleParts.push(option.name_ru + suffix);
+        titlePartsUz.push((option.name_uz?.trim() || option.name_ru) + suffix);
       }
       if (groupQty < group.min_qty) {
         return {
@@ -302,6 +346,8 @@ export function preparePublicOrder(body: unknown):
     const hasOptions = Boolean(options.portion) || options.modifiers.length > 0;
     normalizedItems.push({
       productId: product.id,
+      titleUz: (product.title_uz?.trim() || product.title_ru)
+        + (titlePartsUz.length ? ` (${titlePartsUz.join(", ")})` : ""),
       title: titleParts.length ? `${product.title_ru} (${titleParts.join(", ")})` : product.title_ru,
       price,
       quantity: item.quantity,
@@ -326,6 +372,14 @@ export function preparePublicOrder(body: unknown):
     : 0;
   const bonusEarned = Math.round(total * (bonusPercent / 100));
 
+  const externalId = buildExternalId();
+  const debit = db.prepare(`UPDATE products SET stock = stock - ?, stock_limited = 1,
+    updated_at = ? WHERE id = ? AND stock >= ?`);
+  const hold = db.prepare("INSERT INTO stock_reservations (external_id, product_id, quantity) VALUES (?, ?, ?)");
+  for (const [id, quantity] of quantities) {
+    if (!debit.run(quantity, nowIso(), id, quantity).changes) throw new Error("Stock changed during reservation");
+    hold.run(externalId, id, quantity);
+  }
   return {
     ok: true,
     value: {
@@ -345,7 +399,7 @@ export function preparePublicOrder(body: unknown):
         : `${ORDER_TYPE_LABELS[orderType]}: ${branchResolution.branch?.name ?? ""}${
             branchResolution.branch?.address ? `, ${branchResolution.branch.address}` : ""
           }`,
-      externalId: buildExternalId(),
+      externalId,
       payment,
     },
   };
@@ -410,7 +464,9 @@ export function createPublicOrder(prepared: PreparedOrder, syncMeta: OrderSyncMe
         item.price,
         item.quantity,
         item.total,
-        item.options ? JSON.stringify(item.options) : ""
+        // Keep the translated purchase snapshot with the original selection.
+        // Older rows without a translation retain their historical title.
+        JSON.stringify({ ...item.options, titleUz: item.titleUz })
       );
     }
 
@@ -422,13 +478,8 @@ export function createPublicOrder(prepared: PreparedOrder, syncMeta: OrderSyncMe
         )
         VALUES (?, ?, '', '', ?, ?, 1, 1, ?, ?)
         ON CONFLICT(phone) DO UPDATE SET
-          full_name = CASE
-            WHEN excluded.full_name != '' THEN excluded.full_name
-            ELSE customers.full_name
-          END,
           total_spent = customers.total_spent + excluded.total_spent,
           total_orders = customers.total_orders + 1,
-          is_active = 1,
           updated_at = excluded.updated_at
       `).run(
         prepared.customerName,
@@ -472,8 +523,6 @@ export function createPublicOrder(prepared: PreparedOrder, syncMeta: OrderSyncMe
       provider: prepared.payment.provider?.toString().trim() || "",
       status: prepared.payment.status?.toString().trim() || "pending",
       transactionId: prepared.payment.transactionId ?? null,
-      session: prepared.payment.session ?? null,
-      cardNumber: prepared.payment.cardNumber?.toString().trim() || "",
     },
   };
 }

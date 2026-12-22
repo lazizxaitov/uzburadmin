@@ -19,7 +19,7 @@ export async function GET() {
   const db = getDb();
   const products = db
     .prepare(
-      `SELECT p.*, c.name_ru as category_name_ru, c.name_uz as category_name_uz
+      `SELECT p.*, c.name_ru as category_name_ru, c.name_uz as category_name_uz, c.is_active AS category_is_active
        FROM products p
        LEFT JOIN categories c ON c.id = p.category_id
        ORDER BY p.is_popular DESC, p.created_at DESC`
@@ -92,6 +92,9 @@ export async function POST(request: Request) {
   const priceTextUz = body?.priceTextUz?.toString()?.trim() ?? null;
   const pricingMode = body?.pricingMode === "portion" ? "portion" : "quantity";
   const stock = Number(body?.stock ?? 0);
+  if (!Number.isSafeInteger(stock) || stock < 0) {
+    return NextResponse.json({ error: "Укажите целый неотрицательный остаток" }, { status: 400 });
+  }
   const isActive = body?.isActive === false ? 0 : 1;
   const isPopular = body?.isPopular === true ? 1 : 0;
   const images = Array.isArray(body?.images) ? body.images : [];
@@ -103,7 +106,7 @@ export async function POST(request: Request) {
   const modifierGroups = parseModifierGroupsInput(body?.modifierGroups);
 
   if (!titleRu || !titleUz) {
-    return NextResponse.json({ error: "Missing title" }, { status: 400 });
+    return NextResponse.json({ error: "Укажите название товара на обоих языках" }, { status: 400 });
   }
 
   if (pricingMode === "portion" && portionOptions.length === 0) {
@@ -131,8 +134,8 @@ export async function POST(request: Request) {
       .prepare(
         `INSERT INTO products
          (category_id, title_ru, title_uz, description_title_ru, description_title_uz, description_text_ru, description_text_uz,
-          price, price_text_ru, price_text_uz, pricing_mode, stock, is_active, is_popular, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          price, price_text_ru, price_text_uz, pricing_mode, stock, is_active, admin_hidden, is_popular, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         categoryId,
@@ -148,6 +151,7 @@ export async function POST(request: Request) {
         pricingMode,
         stock,
         isActive,
+        1 - isActive,
         isPopular,
         now,
         now

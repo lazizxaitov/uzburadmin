@@ -86,7 +86,7 @@ export async function pollIikoOrderStatuses() {
     const since = new Date(Date.now() - 2 * 24 * 3600_000).toISOString();
     const orders = db.prepare(`
       SELECT id, iiko_order_id, branch_id FROM orders
-      WHERE iiko_order_id != '' AND status NOT IN ('delivered', 'canceled') AND created_at >= ?
+      WHERE iiko_order_id != '' AND status NOT IN ('delivered', 'canceled', 'cancelled') AND created_at >= ?
       LIMIT 200
     `).all(since) as Array<{ id: number; iiko_order_id: string; branch_id: number | null }>;
     if (!orders.length) return;

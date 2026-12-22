@@ -1,59 +1,12 @@
 "use client";
 
+import { statusLabels } from "@/lib/staff-labels";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 
-type OrderItem = {
-  order_id: number;
-  product_id: number | null;
-  title: string;
-  price: number;
-  quantity: number;
-  total: number;
-};
+import { matchesOrder, useCashierOrders, type Order } from "./use-cashier-orders";
 
-type Order = {
-  id: number;
-  external_id: string | null;
-  customer_name: string;
-  customer_phone: string;
-  status: string;
-  address_text: string;
-  branch_id: number | null;
-  branch_name: string;
-  order_type?: string;
-  subtotal: number;
-  delivery_fee: number;
-  total: number;
-  bonus_earned: number;
-  payment_method: string | null;
-  payment_provider: string | null;
-  payment_status: string | null;
-  payment_card_mask: string | null;
-  poster_incoming_order_id: string | null;
-  poster_transaction_id: string | null;
-  poster_sync_status: string | null;
-  poster_sync_error: string | null;
-  accepted_at: string | null;
-  on_way_at: string | null;
-  delivered_at: string | null;
-  canceled_at: string | null;
-  cancel_reason: string | null;
-  created_at: string;
-  updated_at: string;
-  items: OrderItem[];
-};
-
-const statusLabels: Record<string, string> = {
-  new: "Новый",
-  accepted: "Принят",
-  cooking: "Готовится",
-  ready: "Готов",
-  on_way: "В пути",
-  delivered: "Доставлен",
-  canceled: "Отклонен",
-};
 
 /** Следующие шаги для кассира; в «delivered» начисляются бонусы клиенту. */
 function nextSteps(order: Order): Array<{ status: string; label: string }> {
@@ -86,6 +39,7 @@ function formatDate(value: string | null) {
   return date.toLocaleString("ru-RU", {
     day: "2-digit",
     month: "2-digit",
+    timeZone: "Asia/Tashkent",
     hour: "2-digit",
     minute: "2-digit",
   });
@@ -127,34 +81,12 @@ function PosterSyncBadge({
 
 export default function CashierDashboard() {
   const router = useRouter();
-  const [orders, setOrders] = useState<Order[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { orders, loading, failed, updated, refresh, load } = useCashierOrders(5000);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [rejecting, setRejecting] = useState<Order | null>(null);
   const [cancelReason, setCancelReason] = useState("");
+  const [query, setQuery] = useState("");
   const [branchFilter, setBranchFilter] = useState("all");
-
-  const load = async (preserveLoading = false) => {
-    if (!preserveLoading) {
-      setLoading(true);
-    }
-    const response = await fetch("/api/cashier/orders", { cache: "no-store" });
-    if (response.status === 401) {
-      router.push("/cashier/login");
-      return;
-    }
-    const data = await response.json().catch(() => null);
-    setOrders(data?.items ?? []);
-    setLoading(false);
-  };
-
-  useEffect(() => {
-    load();
-    const timer = window.setInterval(() => {
-      load(true);
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, []);
 
   const branchNames = useMemo(
     () => [...new Set(orders.map((item) => item.branch_name).filter(Boolean))],
@@ -165,11 +97,12 @@ export default function CashierDashboard() {
     () =>
       orders.filter(
         (item) =>
+          matchesOrder(item, query) &&
           item.status !== "delivered" &&
           item.status !== "canceled" &&
           (branchFilter === "all" || item.branch_name === branchFilter),
       ),
-    [orders, branchFilter]
+    [orders, branchFilter, query]
   );
 
   const logout = async () => {
@@ -177,18 +110,24 @@ export default function CashierDashboard() {
     router.push("/cashier/login");
   };
 
+  const [actionError, setActionError] = useState(false);
   const updateStatus = async (orderId: number, status: string, reason = "") => {
     setBusyId(orderId);
-    const response = await fetch(`/api/cashier/orders/${orderId}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status, cancelReason: reason }),
-    });
-    setBusyId(null);
-    if (response.ok) {
+    setActionError(false);
+    try {
+      const response = await fetch(`/api/cashier/orders/${orderId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status, cancelReason: reason }),
+      });
+      if (!response.ok) throw new Error();
       setRejecting(null);
       setCancelReason("");
-      load(true);
+      load();
+    } catch {
+      setActionError(true);
+    } finally {
+      setBusyId(null);
     }
   };
 
@@ -202,7 +141,7 @@ export default function CashierDashboard() {
             </p>
             <h1 className="mt-2 text-3xl font-extrabold text-[var(--ink)]">Касса</h1>
             <p className="mt-2 text-sm text-[var(--muted)]">
-              Новые заказы, подтверждение и отклонение в одном окне.
+              После выдачи заказа подтвердите приём наличных в истории.
             </p>
           </div>
           <div className="flex flex-wrap gap-3">
@@ -213,7 +152,7 @@ export default function CashierDashboard() {
               История
             </Link>
             <button
-              onClick={() => load()}
+              onClick={refresh}
               className="rounded-2xl border border-[var(--stroke)] bg-white px-4 py-3 text-sm font-bold text-[var(--ink)] shadow-sm transition hover:-translate-y-[1px] hover:border-[var(--brand)]"
             >
               Обновить
@@ -229,6 +168,9 @@ export default function CashierDashboard() {
 
         <div className="rounded-3xl border border-[var(--stroke)] bg-[var(--surface)] p-5 shadow-[var(--shadow)]">
           <div className="flex flex-wrap gap-4 text-sm font-semibold text-[var(--muted)]">
+            <input value={query} onChange={event => setQuery(event.target.value)}
+              placeholder="Поиск по номеру, имени, телефону"
+              className="rounded-xl border border-[var(--stroke)] bg-white px-3 py-1 min-w-64" />
             <span>Активных заказов: {activeOrders.length}</span>
             <span>Всего заказов: {orders.length}</span>
             {branchNames.length ? (
@@ -251,7 +193,14 @@ export default function CashierDashboard() {
           </div>
         </div>
 
-        {loading ? (
+        {actionError && <p role="alert">Не удалось подтвердить изменение статуса. Обновите список заказов.</p>}
+        {failed && (
+          <div role="alert" className="rounded-2xl bg-amber-50 p-4 text-amber-950">
+            Не удалось обновить заказы. {updated && `Показаны данные на ${updated}.`}
+            <button type="button" disabled={loading} className="ml-3 font-bold underline" onClick={refresh}>Повторить</button>
+          </div>
+        )}
+        {failed && !updated ? null : loading ? (
           <div className="rounded-3xl border border-[var(--stroke)] bg-[var(--surface)] p-8 text-sm text-[var(--muted)] shadow-[var(--shadow)]">
             Загрузка заказов...
           </div>
@@ -270,6 +219,7 @@ export default function CashierDashboard() {
                   <div>
                     <p className="text-xs font-semibold uppercase tracking-[0.15em] text-[var(--muted)]">
                       Заказ #{order.id}
+                      {order.external_id && <span className="block mt-1 break-all tracking-normal">{order.external_id}</span>}
                     </p>
                     <h2 className="mt-2 text-2xl font-extrabold text-[var(--ink)]">
                       {statusLabels[order.status] ?? order.status}

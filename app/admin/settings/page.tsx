@@ -1,9 +1,20 @@
 "use client";
 
+import { importSummary, syncLabel } from "@/lib/staff-labels";
+import Image from "next/image";
 import { useEffect, useState } from "react";
 
 import { Card, GhostButton, PrimaryButton, SectionTitle } from "../_components/ui";
 import ImageCropper from "../_components/image-cropper";
+
+const connectionError = "Нет связи с сервером. Повторите попытку.";
+
+async function fetchSettings(path: string) {
+  const response = await fetch(path);
+  const data = await response.json();
+  if (!response.ok || !data?.item) throw new Error(connectionError);
+  return data.item;
+}
 
 type Settings = {
   cafe_name: string;
@@ -130,8 +141,8 @@ export default function SettingsPage() {
     eskiz_password: "",
     eskiz_from: "4546",
     eskiz_callback_url: "",
-    cashier_username: "uzburkassa",
-    cashier_password: "kassa123",
+    cashier_username: "",
+    cashier_password: "",
   });
   const [poster, setPoster] = useState<PosterSettings>({
     account_name: "",
@@ -195,26 +206,25 @@ export default function SettingsPage() {
     text: string;
   }>({ ok: null, text: "Не проверено" });
 
+  const [loadFailed, setLoadFailed] = useState(false);
+
   const load = async () => {
     setLoading(true);
-    const [settingsRes, posterRes, iikoRes] = await Promise.all([
-      fetch("/api/settings"),
-      fetch("/api/poster/settings"),
-      fetch("/api/iiko/settings"),
-    ]);
-    const settingsData = await settingsRes.json();
-    const posterData = await posterRes.json();
-    const iikoData = await iikoRes.json();
-    if (settingsData?.item) {
-      setForm(settingsData.item);
+    setMessage("");
+    setSaveResult(null);
+    try {
+      const [settings, posterSettings, iikoSettings] = await Promise.all(
+        ["/api/settings", "/api/poster/settings", "/api/iiko/settings"].map(fetchSettings),
+      );
+      setForm({ ...settings, mobile_api_key: "", plum_password: "", eskiz_password: "", cashier_password: "" });
+      setPoster({ ...posterSettings, access_token: "", password: "", webhook_secret: "" });
+      setIiko({ ...iikoSettings, api_login: "", client_secret: "" });
+      setLoadFailed(false);
+    } catch {
+      setLoadFailed(true);
+    } finally {
+      setLoading(false);
     }
-    if (posterData?.item) {
-      setPoster(posterData.item);
-    }
-    if (iikoData?.item) {
-      setIiko(iikoData.item);
-    }
-    setLoading(false);
   };
 
   useEffect(() => {
@@ -236,6 +246,7 @@ export default function SettingsPage() {
       "cashier",
     ].includes(section);
 
+    const saves = (name: SaveSection) => section === "all" || section === name;
     if (savesGeneralSettings) {
       requests.push(fetch("/api/settings", {
         method: "PUT",
@@ -265,22 +276,22 @@ export default function SettingsPage() {
           splashSubtitleUz: form.splash_subtitle_uz,
           splashShowOnce: form.splash_show_once === 1,
           catalogMode: "real",
-          mobileApiKey: form.mobile_api_key,
+          mobileApiKey: saves("application") ? form.mobile_api_key : undefined,
           plumBaseUrl: form.plum_base_url,
           plumUsername: form.plum_username,
-          plumPassword: form.plum_password,
+          plumPassword: saves("plum") ? form.plum_password : undefined,
           eskizEnabled: form.eskiz_enabled === 1,
           eskizEmail: form.eskiz_email,
-          eskizPassword: form.eskiz_password,
+          eskizPassword: saves("eskiz") ? form.eskiz_password : undefined,
           eskizFrom: form.eskiz_from,
           eskizCallbackUrl: form.eskiz_callback_url,
-          cashierUsername: form.cashier_username,
-          cashierPassword: form.cashier_password,
+          cashierUsername: saves("cashier") ? form.cashier_username : undefined,
+          cashierPassword: saves("cashier") ? form.cashier_password : undefined,
         }),
       }));
     }
 
-    if (section === "all" || section === "poster") {
+    if (saves("poster")) {
       requests.push(fetch("/api/poster/settings", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -302,7 +313,7 @@ export default function SettingsPage() {
       }));
     }
 
-    if (section === "all" || section === "iiko") {
+    if (saves("iiko")) {
       requests.push(fetch("/api/iiko/settings", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -333,10 +344,26 @@ export default function SettingsPage() {
         const error = await failedResponse.json().catch(() => null);
         throw new Error(error?.error ?? "Не удалось сохранить настройки");
       }
+      if (savesGeneralSettings) {
+        setForm((prev) => ({
+          ...prev,
+          mobile_api_key: saves("application") ? "" : prev.mobile_api_key,
+          plum_password: saves("plum") ? "" : prev.plum_password,
+          eskiz_password: saves("eskiz") ? "" : prev.eskiz_password,
+          cashier_password: saves("cashier") ? "" : prev.cashier_password,
+        }));
+      }
+      if (saves("poster")) {
+        setPoster((prev) => ({ ...prev, access_token: "", password: "", webhook_secret: "" }));
+      }
+      if (saves("iiko")) {
+        setIiko((prev) => ({ ...prev, client_secret: "", api_login: "" }));
+      }
       setSaveResult({ section, ok: true, text: "Сохранено" });
       setMessage("Сохранено");
     } catch (error) {
-      const text = error instanceof Error ? error.message : "Не удалось сохранить настройки";
+      const text = error instanceof TypeError ? connectionError
+        : error instanceof Error ? error.message : "Не удалось сохранить настройки";
       setSaveResult({ section, ok: false, text });
       setMessage(text);
     } finally {
@@ -344,91 +371,63 @@ export default function SettingsPage() {
     }
   };
 
-  const testConnection = async () => {
-    setTesting(true);
+  async function runIntegration(
+    path: string,
+    setBusy: (value: boolean) => void,
+    label: string,
+  ) {
+    setBusy(true);
     setMessage("");
-    const response = await fetch("/api/poster/settings", { method: "POST" });
-    const data = await response.json().catch(() => null);
-    setTesting(false);
-    setMessage(response.ok ? "Подключение к Poster успешно" : data?.error ?? "Ошибка подключения");
-    load();
-  };
+    setSaveResult(null);
+    const plum = path === "plum/test";
+    if (plum) setPlumStatus({ ok: null, text: "Проверка..." });
+    try {
+      const response = await fetch("/api/" + path, { method: "POST" });
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data) {
+        const text = response.status === 401
+          ? "Войдите снова"
+          : data?.error || "Не удалось выполнить запрос";
+        if (plum) setPlumStatus({ ok: false, text });
+        setMessage(text);
+        return;
+      }
+      if (plum) {
+        const text = `Подключено. Транзакций найдено: ${data.totalTransactions ?? 0}`;
+        setPlumStatus({ ok: true, text });
+        setMessage("Plum. " + text);
+      } else {
+        setMessage(path.endsWith("/sync")
+          ? label + ": " + importSummary(data.importedCategories ?? 0, data.importedProducts ?? 0, data.importedModifierGroups)
+          : "Подключение к " + label + " успешно");
+      }
+      // A connection test must not replace unsaved edits in the other sections.
+      const provider = path.split("/")[0];
+      if (provider === "poster" || provider === "iiko") {
+        try {
+          const { is_connected, last_sync_at, last_sync_status, last_sync_error } =
+            await fetchSettings("/api/" + provider + "/settings");
+          const status = { is_connected, last_sync_at, last_sync_status, last_sync_error };
+          if (provider === "poster") setPoster(prev => ({ ...prev, ...status }));
+          else setIiko(prev => ({ ...prev, ...status }));
+        } catch {
+          setMessage(prev => prev + ". Не удалось обновить статус");
+        }
+      }
+    } catch {
+      if (plum) setPlumStatus({ ok: false, text: connectionError });
+      setMessage(connectionError);
+    } finally {
+      setBusy(false);
+    }
+  }
 
-  const runSync = async () => {
-    setSyncing(true);
-    setMessage("");
-    const response = await fetch("/api/poster/sync", { method: "POST" });
-    const data = await response.json().catch(() => null);
-    setSyncing(false);
-    setMessage(
-      response.ok
-        ? `Синхронизировано: ${data?.importedCategories ?? 0} категорий, ${data?.importedProducts ?? 0} товаров`
-        : data?.error ?? "Ошибка синхронизации",
-    );
-    load();
-  };
-
-  const testIikoConnection = async () => {
-    setTestingIiko(true);
-    setMessage("");
-    const response = await fetch("/api/iiko/settings", { method: "POST" });
-    const data = await response.json().catch(() => null);
-    setTestingIiko(false);
-    setMessage(response.ok ? "Подключение к iiko успешно" : data?.error ?? "Ошибка подключения к iiko");
-    load();
-  };
-
-  const runIikoSync = async () => {
-    setSyncingIiko(true);
-    setMessage("");
-    const response = await fetch("/api/iiko/sync", { method: "POST" });
-    const data = await response.json().catch(() => null);
-    setSyncingIiko(false);
-    setMessage(
-      response.ok
-        ? `iiko: ${data?.importedCategories ?? 0} категорий, ${data?.importedProducts ?? 0} товаров`
-        : data?.error ?? "Ошибка синхронизации iiko",
-    );
-    load();
-  };
-
-  const testPlumConnection = async () => {
-    setTestingPlum(true);
-    setMessage("");
-    setPlumStatus({ ok: null, text: "Проверка..." });
-    const response = await fetch("/api/plum/test", { method: "POST" });
-    const data = await response.json().catch(() => null);
-    setTestingPlum(false);
-    setPlumStatus(
-      response.ok
-        ? {
-            ok: true,
-            text: `Подключено. Транзакций найдено: ${data?.totalTransactions ?? 0}`,
-          }
-        : {
-            ok: false,
-            text: data?.error ?? "Ошибка подключения к Plum",
-          },
-    );
-    setMessage(
-      response.ok
-        ? `Подключение к Plum успешно. Доступ к API подтвержден. Транзакций найдено: ${data?.totalTransactions ?? 0}`
-        : data?.error ?? "Ошибка подключения к Plum",
-    );
-  };
-
-  const testEskizConnection = async () => {
-    setTestingEskiz(true);
-    setMessage("");
-    const response = await fetch("/api/eskiz/test", { method: "POST" });
-    const data = await response.json().catch(() => null);
-    setTestingEskiz(false);
-    setMessage(
-      response.ok
-        ? `Подключение к Eskiz успешно. Token: ${data?.tokenPreview ?? "ok"}`
-        : data?.error ?? "Ошибка подключения к Eskiz",
-    );
-  };
+  const testConnection = () => runIntegration("poster/settings", setTesting, "Poster");
+  const runSync = () => runIntegration("poster/sync", setSyncing, "Poster");
+  const testIikoConnection = () => runIntegration("iiko/settings", setTestingIiko, "iiko");
+  const runIikoSync = () => runIntegration("iiko/sync", setSyncingIiko, "iiko");
+  const testPlumConnection = () => runIntegration("plum/test", setTestingPlum, "Plum");
+  const testEskizConnection = () => runIntegration("eskiz/test", setTestingEskiz, "Eskiz");
 
   const uploadImage = async (file: File) => {
     const body = new FormData();
@@ -436,7 +435,7 @@ export default function SettingsPage() {
     const response = await fetch("/api/upload", { method: "POST", body });
     if (!response.ok) {
       const error = await response.json().catch(() => null);
-      throw new Error(error?.error ?? `Upload failed (${response.status})`);
+      throw new Error(error?.error ?? `Не удалось загрузить файл (${response.status})`);
     }
     const data = await response.json();
     return data.url as string;
@@ -444,6 +443,15 @@ export default function SettingsPage() {
 
   if (loading) {
     return <div className="text-sm text-[var(--muted)]">Загрузка...</div>;
+  }
+
+  if (loadFailed) {
+    return (
+      <div role="alert" className="space-y-3">
+        <p>Не удалось загрузить настройки.</p>
+        <GhostButton onClick={load}>Повторить</GhostButton>
+      </div>
+    );
   }
 
   return (
@@ -461,7 +469,7 @@ export default function SettingsPage() {
       </div>
 
       {message ? (
-        <div className="rounded-2xl border border-[var(--stroke)] bg-white px-4 py-3 text-sm font-semibold text-[var(--ink)]">
+        <div role="status" className="rounded-2xl border border-[var(--stroke)] bg-white px-4 py-3 text-sm font-semibold text-[var(--ink)]">
           {message}
         </div>
       ) : null}
@@ -539,7 +547,7 @@ export default function SettingsPage() {
           </p>
           <div className="grid gap-4 md:grid-cols-2">
             <Field label="API key для мобилки">
-              <input value={form.mobile_api_key} onChange={(e) => setForm({ ...form, mobile_api_key: e.target.value })} className={inputClass} />
+              <input type="password" autoComplete="new-password" placeholder="Пусто — без изменений" value={form.mobile_api_key} onChange={(e) => setForm({ ...form, mobile_api_key: e.target.value })} className={inputClass} />
             </Field>
           </div>
           <SectionSaveControls section="application" onSave={save} savingSection={savingSection} saveResult={saveResult} />
@@ -567,9 +575,12 @@ export default function SettingsPage() {
                 className={inputClass}
               />
               {form.splash_image_url ? (
-                <img
+                <Image
                   src={form.splash_image_url}
-                  alt="Splash preview"
+                  alt="Предпросмотр заставки"
+                  width={1080}
+                  height={1920}
+                  unoptimized
                   className="h-44 w-full rounded-2xl object-contain bg-white"
                 />
               ) : null}
@@ -634,7 +645,7 @@ export default function SettingsPage() {
           </Field>
           <Field label="Пароль Plum">
             <input
-              type="password"
+              type="password" autoComplete="new-password" placeholder="Пусто — без изменений"
               value={form.plum_password}
               onChange={(e) => setForm({ ...form, plum_password: e.target.value })}
               className={inputClass}
@@ -680,7 +691,7 @@ export default function SettingsPage() {
           </Field>
           <Field label="Пароль Eskiz">
             <input
-              type="password"
+              type="password" autoComplete="new-password" placeholder="Пусто — без изменений"
               value={form.eskiz_password}
               onChange={(e) => setForm({ ...form, eskiz_password: e.target.value })}
               className={inputClass}
@@ -724,14 +735,14 @@ export default function SettingsPage() {
           </Field>
           <Field label="Пароль кассы">
             <input
-              type="password"
+              type="password" autoComplete="new-password" placeholder="Пусто — без изменений"
               value={form.cashier_password}
               onChange={(e) => setForm({ ...form, cashier_password: e.target.value })}
               className={inputClass}
             />
           </Field>
           <p className="text-xs text-[var(--muted)]">
-            Эти данные используются кассиром для входа и обработки заказов: принять, отклонить, отправить, завершить.
+            Оставьте пароль пустым, чтобы сохранить текущий. При смене логина укажите новый пароль.
           </p>
           <SectionSaveControls section="cashier" onSave={save} savingSection={savingSection} saveResult={saveResult} />
         </Card>
@@ -742,7 +753,7 @@ export default function SettingsPage() {
             <input value={poster.account_name} onChange={(e) => setPoster({ ...poster, account_name: e.target.value })} placeholder="subdomain" className={inputClass} />
           </Field>
           <Field label="Token">
-            <input value={poster.access_token} onChange={(e) => setPoster({ ...poster, access_token: e.target.value })} className={inputClass} />
+            <input type="password" autoComplete="new-password" placeholder="Пусто — без изменений" value={poster.access_token} onChange={(e) => setPoster({ ...poster, access_token: e.target.value })} className={inputClass} />
           </Field>
           <div className="grid gap-3 md:grid-cols-3">
             <SwitchRow
@@ -763,7 +774,7 @@ export default function SettingsPage() {
           </div>
           <div className="grid gap-4 md:grid-cols-2">
             <SwitchRow
-              label="Авто-sync по таймеру"
+              label="Автосинхронизация по таймеру"
               checked={poster.auto_sync_enabled === 1}
               onChange={(checked) => setPoster({ ...poster, auto_sync_enabled: checked ? 1 : 0 })}
             />
@@ -798,8 +809,8 @@ export default function SettingsPage() {
           </div>
           <div className="rounded-2xl bg-white p-4 text-sm">
             <p><b>Статус:</b> {poster.is_connected ? "Подключено" : "Не подключено"}</p>
-            <p><b>Последний sync:</b> {poster.last_sync_at || "—"}</p>
-            <p><b>Результат:</b> {poster.last_sync_error || poster.last_sync_status || "—"}</p>
+            <p><b>Последняя синхронизация:</b> {poster.last_sync_at || "—"}</p>
+            <p><b>Результат:</b> {poster.last_sync_error || syncLabel(poster.last_sync_status) || "—"}</p>
           </div>
           <div className="flex flex-wrap gap-3">
             <PrimaryButton onClick={testConnection} disabled={testing}>
@@ -822,11 +833,11 @@ export default function SettingsPage() {
               <input value={iiko.app_id} onChange={(e) => setIiko({ ...iiko, app_id: e.target.value })} className={inputClass} />
             </Field>
             <Field label="Client Secret">
-              <input type="password" value={iiko.client_secret} onChange={(e) => setIiko({ ...iiko, client_secret: e.target.value })} className={inputClass} />
+              <input type="password" autoComplete="new-password" placeholder="Пусто — без изменений" value={iiko.client_secret} onChange={(e) => setIiko({ ...iiko, client_secret: e.target.value })} className={inputClass} />
             </Field>
           </div>
           <Field label="API Key">
-            <input type="password" value={iiko.api_login} onChange={(e) => setIiko({ ...iiko, api_login: e.target.value })} className={inputClass} />
+            <input type="password" autoComplete="new-password" placeholder="Пусто — без изменений" value={iiko.api_login} onChange={(e) => setIiko({ ...iiko, api_login: e.target.value })} className={inputClass} />
           </Field>
           <p className="text-xs text-[var(--muted)]">
             App ID и Client Secret берутся из портала разработчика iiko, API Key — из iikoWeb. Авторизация использует `/api/v2/access_token`.
@@ -851,7 +862,7 @@ export default function SettingsPage() {
             <SwitchRow label="Картинки" checked={iiko.import_images === 1} onChange={(checked) => setIiko({ ...iiko, import_images: checked ? 1 : 0 })} />
           </div>
           <div className="grid gap-4 md:grid-cols-2">
-            <SwitchRow label="Авто-sync" checked={iiko.auto_sync_enabled === 1} onChange={(checked) => setIiko({ ...iiko, auto_sync_enabled: checked ? 1 : 0 })} />
+            <SwitchRow label="Автосинхронизация" checked={iiko.auto_sync_enabled === 1} onChange={(checked) => setIiko({ ...iiko, auto_sync_enabled: checked ? 1 : 0 })} />
             <Field label="Интервал, мин">
               <input type="number" min={1} value={iiko.auto_sync_interval_minutes} onChange={(e) => setIiko({ ...iiko, auto_sync_interval_minutes: Number(e.target.value) || 30 })} className={inputClass} />
             </Field>
@@ -859,8 +870,8 @@ export default function SettingsPage() {
           <SwitchRow label="Отправлять заказы в iiko" checked={iiko.send_orders_to_iiko === 1} onChange={(checked) => setIiko({ ...iiko, send_orders_to_iiko: checked ? 1 : 0 })} />
           <div className="rounded-2xl bg-white p-4 text-sm">
             <p><b>Статус:</b> {iiko.is_connected ? "Подключено" : "Не подключено"}</p>
-            <p><b>Последний sync:</b> {iiko.last_sync_at || "—"}</p>
-            <p><b>Результат:</b> {iiko.last_sync_error || iiko.last_sync_status || "—"}</p>
+            <p><b>Последняя синхронизация:</b> {iiko.last_sync_at || "—"}</p>
+            <p><b>Результат:</b> {iiko.last_sync_error || syncLabel(iiko.last_sync_status) || "—"}</p>
           </div>
           <div className="flex flex-wrap gap-3">
             <PrimaryButton onClick={testIikoConnection} disabled={testingIiko}>

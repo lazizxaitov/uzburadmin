@@ -1,4 +1,6 @@
+import { importSummary } from "@/lib/staff-labels";
 import "server-only";
+import { imageOverrideSql, importCopy } from "./product-overrides";
 
 import fs from "node:fs";
 import path from "node:path";
@@ -35,6 +37,7 @@ type IikoGroup = {
   id?: string;
   name?: string;
   items?: Raw[];
+  isHidden?: boolean;
 };
 
 type IikoProductMetadata = {
@@ -136,16 +139,25 @@ function getSettings() {
 }
 
 /**
- * После синхронизации в админке остаётся только то, что есть в iiko:
- * всё остальное (старые и добавленные вручную позиции) удаляется.
+ * Зеркало только для записей iiko, кроме явно скрытых оператором позиций. Для них
+ * сохраняем запрет и идентификатор даже при временном исчезновении.
  * Если iiko вернул пустой список — ничего не удаляем (защита от сбоя).
  */
 function removeMissing(table: "categories" | "products", ids: string[]) {
   if (!ids.length) return;
   const placeholders = ids.map(() => "?").join(", ");
-  getDb()
-    .prepare(`DELETE FROM ${table} WHERE iiko_id IS NULL OR iiko_id = '' OR iiko_id NOT IN (${placeholders})`)
-    .run(...ids);
+  // An iiko menu is not a complete inventory of manual or Poster records.
+  const missing = `synced_from_iiko = 1 AND NULLIF(iiko_id, '') IS NOT NULL
+    AND synced_from_poster = 0 AND NULLIF(poster_id, '') IS NULL
+    AND iiko_id NOT IN (${placeholders})`;
+  const db = getDb();
+  // Retain an operator's hide and the stable POS ID across temporary absence.
+  db.transaction(() => {
+    db.prepare(`UPDATE ${table} SET source_active = 0, is_active = 0, updated_at = ?
+      WHERE admin_hidden = 1 AND ${missing}`).run(nowIso(), ...ids);
+    db.prepare(`DELETE FROM ${table} WHERE ${missing}
+      AND admin_hidden = 0`).run(...ids);
+  })();
 }
 
 function parseSizes(product: Raw): ParsedSize[] {
@@ -353,15 +365,16 @@ export async function runIikoSync(): Promise<IikoSyncResult> {
         const importedIds: string[] = [];
         const upsert = db.prepare(`
           INSERT INTO categories (
-            iiko_id, name_ru, name_uz, slug, image_url, sort_order, is_active,
+            iiko_id, name_ru, name_uz, slug, image_url, sort_order, source_active, is_active,
             synced_from_iiko, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
           ON CONFLICT(iiko_id) DO UPDATE SET
             name_ru = excluded.name_ru,
             name_uz = excluded.name_uz,
             image_url = excluded.image_url,
             sort_order = excluded.sort_order,
-            is_active = excluded.is_active,
+            source_active = excluded.source_active,
+            is_active = excluded.source_active AND NOT categories.admin_hidden,
             synced_from_iiko = 1,
             updated_at = excluded.updated_at
         `);
@@ -371,6 +384,7 @@ export async function runIikoSync(): Promise<IikoSyncResult> {
           const name = text(group.name);
           if (!id || !name) continue;
           importedIds.push(id);
+          const available = Number(group.isHidden !== true);
           upsert.run(
             id,
             name,
@@ -378,7 +392,7 @@ export async function runIikoSync(): Promise<IikoSyncResult> {
             `${slugify(name)}-${id.slice(0, 8)}`,
             null,
             index,
-            1,
+            available, available,
             now,
             now,
           );
@@ -394,21 +408,23 @@ export async function runIikoSync(): Promise<IikoSyncResult> {
         const upsert = db.prepare(`
           INSERT INTO products (
             iiko_id, category_id, title_ru, title_uz, description_text_ru,
-            description_text_uz, price, pricing_mode, stock, is_active,
+            description_text_uz, price, pricing_mode, stock, source_active, is_active,
             synced_from_iiko, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, ?, ?)
           ON CONFLICT(iiko_id) DO UPDATE SET
             category_id = excluded.category_id,
-            title_ru = excluded.title_ru,
-            title_uz = excluded.title_uz,
-            description_text_ru = excluded.description_text_ru,
-            description_text_uz = excluded.description_text_uz,
+            title_ru = ${importCopy("title_ru")},
+            title_uz = ${importCopy("title_uz")},
+            description_text_ru = ${importCopy("description_text_ru")},
+            description_text_uz = ${importCopy("description_text_uz")},
             price = excluded.price,
             pricing_mode = excluded.pricing_mode,
-            is_active = excluded.is_active,
+            source_active = excluded.source_active,
+            is_active = excluded.source_active AND NOT products.admin_hidden,
             synced_from_iiko = 1,
             updated_at = excluded.updated_at
         `);
+        const imageOverride = db.prepare(imageOverrideSql);
         const clearImages = db.prepare("DELETE FROM product_images WHERE product_id = ?");
         const insertImage = db.prepare("INSERT INTO product_images (product_id, url, sort_order) VALUES (?, ?, ?)");
         const selectPortions = db.prepare(
@@ -422,6 +438,10 @@ export async function runIikoSync(): Promise<IikoSyncResult> {
           "INSERT INTO portion_options (product_id, label_ru, label_uz, price, iiko_size_id) VALUES (?, ?, ?, ?, ?)",
         );
 
+        const unavailableIds: string[] = [];
+        const markUnavailable = db.prepare(
+          "UPDATE products SET source_active = 0, is_active = 0, updated_at = ? WHERE iiko_id = ?",
+        );
         const seenProducts = new Set<string>();
         const importProducts = db.transaction(() => {
           for (const group of groups) {
@@ -438,7 +458,13 @@ export async function runIikoSync(): Promise<IikoSyncResult> {
               if (!id || !name || seenProducts.has(id) || orderItemType === "modifier") continue;
 
               const availablePrices = parseSizes(product);
-              if (!availablePrices.length) continue;
+              if (!availablePrices.length) {
+                // A known SKU with no sellable size must not keep its last price
+                // on sale, even when the empty-menu deletion guard takes effect.
+                unavailableIds.push(id);
+                markUnavailable.run(now, id);
+                continue;
+              }
 
               seenProducts.add(id);
               const defaultSize = availablePrices.find((item) => item.isDefault)
@@ -447,6 +473,7 @@ export async function runIikoSync(): Promise<IikoSyncResult> {
               const description = text(product.description);
 
               importedIds.push(id);
+              const available = Number(product.isHidden !== true);
               upsert.run(
                 id,
                 category?.id ?? null,
@@ -456,13 +483,13 @@ export async function runIikoSync(): Promise<IikoSyncResult> {
                 description,
                 price,
                 availablePrices.length > 1 ? "portion" : "quantity",
-                product.isHidden === true ? 0 : 1,
+                available, available,
                 now,
                 now,
               );
 
               const row = findProduct.get(id) as { id: number };
-              if (settings.import_images === 1) {
+              if (settings.import_images === 1 && !imageOverride.get(row.id)) {
                 clearImages.run(row.id);
                 const imageUrls = [...new Set([
                   ...availablePrices.flatMap((item) => item.images),
@@ -532,7 +559,7 @@ export async function runIikoSync(): Promise<IikoSyncResult> {
           }
         });
         importProducts();
-        removeMissing("products", importedIds);
+        if (importedIds.length) removeMissing("products", [...importedIds, ...unavailableIds]);
       }
 
       db.prepare(`
@@ -543,7 +570,7 @@ export async function runIikoSync(): Promise<IikoSyncResult> {
       `).run(
         Number(result.revision ?? 0),
         now,
-        `Imported ${importedCategories} categories, ${importedProducts} products, ${importedModifierGroups} modifier groups`,
+        importSummary(importedCategories, importedProducts, importedModifierGroups),
         now,
       );
 
@@ -552,7 +579,7 @@ export async function runIikoSync(): Promise<IikoSyncResult> {
       const message = error instanceof Error ? error.message : "iiko sync failed";
       db.prepare(`
         UPDATE iiko_settings
-        SET is_connected = 0, last_sync_status = 'Sync failed',
+        SET is_connected = 0, last_sync_status = 'Ошибка синхронизации',
             last_sync_error = ?, updated_at = ?
         WHERE id = 1
       `).run(message, nowIso());

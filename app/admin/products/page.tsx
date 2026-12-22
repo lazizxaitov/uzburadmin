@@ -1,7 +1,7 @@
 "use client";
 
 import Image from "next/image";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import {
   Card,
@@ -32,12 +32,14 @@ type PortionOption = {
 type Product = {
   id: number;
   created_at?: string;
+  updated_at: string;
   title_ru: string;
   title_uz: string;
   price: number;
   price_text_ru?: string | null;
   price_text_uz?: string | null;
   category_id?: number | null;
+  category_is_active?: number | null;
   category_name_ru?: string | null;
   category_name_uz?: string | null;
   description_title_ru?: string | null;
@@ -47,6 +49,8 @@ type Product = {
   pricing_mode: "quantity" | "portion";
   stock: number;
   is_active: number;
+  admin_hidden: number;
+  source_active: number;
   is_popular: number;
   images: string[];
   synced_from_iiko?: number;
@@ -94,16 +98,22 @@ export default function ProductsPage() {
     modifierGroups: [] as ModifierGroupForm[],
   });
 
+  const latestLoad = useRef(0);
+  const editVersion = useRef<string | undefined>(undefined);
   const load = () => {
+    const revision = ++latestLoad.current;
     setLoading(true);
-    Promise.all([fetch("/api/products"), fetch("/api/categories")])
+    return Promise.all([fetch("/api/products"), fetch("/api/categories")])
       .then(async ([productsRes, categoriesRes]) => {
+        if (!productsRes.ok || !categoriesRes.ok) throw new Error();
         const products = await productsRes.json();
         const cats = await categoriesRes.json();
+        if (revision !== latestLoad.current) return;
         setItems(products.items ?? []);
         setCategories(cats.items ?? []);
       })
-      .finally(() => setLoading(false));
+      .catch(() => { if (revision === latestLoad.current) setError("Не удалось обновить каталог"); })
+      .finally(() => { if (revision === latestLoad.current) setLoading(false); });
   };
 
   useEffect(() => {
@@ -136,6 +146,7 @@ export default function ProductsPage() {
   };
 
   const startEdit = (item: Product) => {
+    editVersion.current = item.updated_at;
     setEditingId(item.id);
     setModalOpen(true);
     setForm({
@@ -149,7 +160,7 @@ export default function ProductsPage() {
       descriptionTextUz: item.description_text_uz ?? "",
       pricingMode: item.pricing_mode,
       stock: item.stock,
-      isActive: item.is_active === 1,
+      isActive: !item.admin_hidden,
       isPopular: item.is_popular === 1,
       images: item.images ?? [],
       portionOptions:
@@ -171,7 +182,7 @@ export default function ProductsPage() {
     const response = await fetch("/api/upload", { method: "POST", body });
     if (!response.ok) {
       const error = await response.json().catch(() => null);
-      const message = error?.error ?? `Upload failed (${response.status})`;
+      const message = error?.error ?? `Не удалось загрузить файл (${response.status})`;
       throw new Error(message);
     }
     const data = await response.json();
@@ -199,6 +210,7 @@ export default function ProductsPage() {
     const remaining = cropQueue.slice(1);
     setCropQueue(remaining);
     if (remaining.length > 0) {
+      setCropOpen(false);
       loadCropFile(remaining[0]);
     } else {
       setCropOpen(false);
@@ -218,6 +230,7 @@ export default function ProductsPage() {
     setSaving(true);
     setError(null);
     const payload = {
+      updatedAt: editingId ? editVersion.current : undefined,
       titleRu: form.titleRu,
       titleUz: form.titleUz,
       categoryId: form.categoryId ? Number(form.categoryId) : null,
@@ -230,41 +243,53 @@ export default function ProductsPage() {
       descriptionTextUz: form.descriptionTextUz || null,
       pricingMode: form.pricingMode,
       stock: Number(form.stock),
-      isActive: form.isActive,
+      isActive: editingId && form.isActive === !items.find(item => item.id === editingId)?.admin_hidden
+        ? undefined : form.isActive,
       isPopular: form.isPopular,
       images: form.images,
       portionOptions: form.portionOptions,
       modifierGroups: form.modifierGroups,
     };
 
-    const response = editingId
-      ? await fetch(`/api/products/${editingId}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        })
-      : await fetch("/api/products", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
+    try {
+      const response = editingId
+        ? await fetch(`/api/products/${editingId}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          })
+        : await fetch("/api/products", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
 
-    if (!response.ok) {
-      const data = await response.json().catch(() => null);
-      setError(data?.error ?? "Не удалось сохранить товар");
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        setError(data?.error ?? "Не удалось сохранить товар");
+        return;
+      }
+
+      resetForm();
+      setModalOpen(false);
+      await load();
+    } catch {
+      setError("Не удалось сохранить товар. Проверьте соединение и повторите.");
+    } finally {
       setSaving(false);
-      return;
     }
-
-    resetForm();
-    setModalOpen(false);
-    load();
-    setSaving(false);
   };
 
-  const remove = async (id: number) => {
-    await fetch(`/api/products/${id}`, { method: "DELETE" });
-    load();
+  const remove = async (id: number, label: string) => {
+    if (!window.confirm(`Удалить товар «${label || "#" + id}»? Это действие нельзя отменить.`)) return;
+    setError(null);
+    try {
+      const response = await fetch(`/api/products/${id}`, { method: "DELETE" });
+      if (!response.ok) throw new Error();
+      await load();
+    } catch {
+      setError("Не удалось удалить товар. Обновите список и повторите попытку.");
+    }
   };
 
   const togglePopular = async (item: Product) => {
@@ -279,20 +304,8 @@ export default function ProductsPage() {
       setError(data?.error ?? "Не удалось изменить популярность товара");
       return;
     }
-    setItems((current) =>
-      current
-        .map((product) =>
-          product.id === item.id
-            ? { ...product, is_popular: isPopular ? 1 : 0 }
-            : product
-        )
-        .sort(
-          (a, b) =>
-            b.is_popular - a.is_popular ||
-            b.created_at?.localeCompare?.(a.created_at ?? "") ||
-            b.id - a.id
-        )
-    );
+    // PATCH advances updated_at. Use the server version on the next edit.
+    await load();
   };
 
   const selectedCategory = categories.find(
@@ -485,7 +498,10 @@ export default function ProductsPage() {
                     <span>ID: {item.id}</span>
                     <span>Категория: {item.category_name_ru ?? "—"}</span>
                     <span>Остаток: {item.stock}</span>
-                    <span>{item.is_active ? "Активен" : "Скрыт"}</span>
+                    <span>
+                      {item.admin_hidden ? "Скрыт" : !item.source_active ? "Недоступен в POS"
+                        : item.category_is_active === 0 ? "Скрыта категория" : "Активен"}
+                    </span>
                     {item.is_popular ? (
                       <span className="font-bold text-amber-600">★ Популярный</span>
                     ) : null}
@@ -504,7 +520,7 @@ export default function ProductsPage() {
                     {item.is_popular ? "★ Убрать" : "☆ В популярные"}
                   </GhostButton>
                   <GhostButton onClick={() => startEdit(item)}>Ред.</GhostButton>
-                  <GhostButton onClick={() => remove(item.id)}>Удал.</GhostButton>
+                  <GhostButton onClick={() => remove(item.id, item.title_ru)}>Удал.</GhostButton>
                 </div>
               </div>
             ))}
@@ -748,7 +764,8 @@ export default function ProductsPage() {
                 setForm((prev) => ({ ...prev, isActive: event.target.checked }))
               }
             />
-            Активен
+            {items.find(item => item.id === editingId)?.source_active === 0
+              ? "Показывать, когда доступен в POS" : "Активен"}
           </label>
           <label className="flex items-center gap-2 text-sm font-semibold">
             <input
@@ -861,6 +878,7 @@ export default function ProductsPage() {
               multiple
               onChange={async (event) => {
                 const files = Array.from(event.target.files ?? []);
+                event.currentTarget.value = "";
                 if (files.length) {
                   startCropQueue(files);
                 }
@@ -901,6 +919,7 @@ export default function ProductsPage() {
 
 
       <ImageCropper
+        key={cropQueue.length}
         open={cropOpen && Boolean(cropSrc)}
         imageSrc={cropSrc ?? ""}
         aspect={productAspect}

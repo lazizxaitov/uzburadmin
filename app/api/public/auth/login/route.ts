@@ -1,12 +1,12 @@
 import { NextResponse } from "next/server";
 
+import { verifyPassword } from "@/lib/credentials";
 import { getDb } from "@/lib/db";
 import { rateLimit, requirePublicApiKey } from "@/lib/public-auth";
 import { serializeCustomerAccount } from "@/lib/public-customer-account";
 import {
   createCustomerSession,
   normalizePhone,
-  verifyCustomerPassword,
 } from "@/lib/public-customer-auth";
 
 export const runtime = "nodejs";
@@ -16,7 +16,7 @@ export async function POST(request: Request) {
   if (authError) {
     return NextResponse.json({ error: authError.message }, { status: authError.status });
   }
-  const rateError = await rateLimit();
+  const rateError = await rateLimit("customer");
   if (rateError) {
     return NextResponse.json({ error: rateError.message }, { status: rateError.status });
   }
@@ -47,25 +47,8 @@ export async function POST(request: Request) {
       }
     | undefined;
 
-  if (!customer || Number(customer.is_active ?? 0) !== 1) {
-    return NextResponse.json(
-      { error: "Аккаунт не найден" },
-      { status: 404 }
-    );
-  }
-
-  if (!customer.password_hash) {
-    return NextResponse.json(
-      { error: "Аккаунт еще не создан, сначала зарегистрируйтесь" },
-      { status: 400 }
-    );
-  }
-
-  if (!verifyCustomerPassword(customer.password_hash, password.trim())) {
-    return NextResponse.json(
-      { error: "Неверный пароль" },
-      { status: 401 }
-    );
+  if (!customer?.is_active || !verifyPassword(customer.password_hash, password.trim())) {
+    return NextResponse.json({ error: "Неверный телефон или пароль" }, { status: 401 });
   }
   const token = createCustomerSession(customer.id);
   return NextResponse.json({

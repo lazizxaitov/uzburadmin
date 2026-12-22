@@ -22,7 +22,13 @@ export default function LoginPage() {
     });
 
     if (!response.ok) {
-      setError("Неверный логин или пароль.");
+      setError(
+        response.status === 429
+          ? "Слишком много попыток. Повторите через минуту."
+          : response.status === 503
+            ? "Вход не настроен. Обратитесь к администратору."
+            : "Неверный логин или пароль.",
+      );
       setLoading(false);
       return;
     }

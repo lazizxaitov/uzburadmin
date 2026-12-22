@@ -1,9 +1,10 @@
 import { NextResponse } from "next/server";
 
-import { getDb } from "@/lib/db";
 import { maybeAutoSyncPoster } from "@/lib/poster-sync";
 import { maybeAutoSyncIiko } from "@/lib/iiko-sync";
 import { rateLimit, requirePublicApiKey } from "@/lib/public-auth";
+
+import { CATALOG_HEADERS, publicBanners } from "@/lib/catalog-visibility";
 
 export const runtime = "nodejs";
 
@@ -18,12 +19,5 @@ export async function GET() {
   }
   await Promise.all([maybeAutoSyncPoster(), maybeAutoSyncIiko()]);
 
-  const db = getDb();
-  const items = db
-    .prepare(
-      "SELECT * FROM banners WHERE is_active = 1 ORDER BY sort_order ASC, created_at DESC"
-    )
-    .all();
-
-  return NextResponse.json({ items });
+  return NextResponse.json({ items: publicBanners() }, { headers: CATALOG_HEADERS });
 }

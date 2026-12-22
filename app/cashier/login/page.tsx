@@ -24,7 +24,13 @@ export default function CashierLoginPage() {
 
     if (!response.ok) {
       setLoading(false);
-      setError("Неверный логин или пароль кассира.");
+      setError(
+        response.status === 429
+          ? "Слишком много попыток. Повторите через минуту."
+          : response.status === 503
+            ? "Вход не настроен. Обратитесь к администратору."
+            : "Неверный логин или пароль кассира.",
+      );
       return;
     }
 

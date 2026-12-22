@@ -1,5 +1,7 @@
 "use client";
 
+import { countLabel } from "@/lib/staff-labels";
+import Image from "next/image";
 import { useEffect, useState } from "react";
 
 import {
@@ -140,7 +142,7 @@ export default function BannersPage() {
     const response = await fetch("/api/upload", { method: "POST", body });
     if (!response.ok) {
       const error = await response.json().catch(() => null);
-      const message = error?.error ?? `Upload failed (${response.status})`;
+      const message = error?.error ?? `Не удалось загрузить файл (${response.status})`;
       throw new Error(message);
     }
     const data = await response.json();
@@ -194,34 +196,37 @@ export default function BannersPage() {
       isActive: form.isActive,
     };
 
-    const response = editingId
-      ? await fetch(`/api/banners/${editingId}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        })
-      : await fetch("/api/banners", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-
-    if (!response.ok) {
-      const data = await response.json().catch(() => null);
-      setError(data?.error ?? "Не удалось сохранить баннер");
+    try {
+      const response = await fetch(editingId ? `/api/banners/${editingId}` : "/api/banners", {
+        method: editingId ? "PUT" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        setError(data?.error ?? "Не удалось сохранить баннер");
+        return;
+      }
+      resetForm();
+      setModalOpen(false);
+      load();
+    } catch {
+      setError("Не удалось сохранить баннер. Проверьте соединение и повторите попытку.");
+    } finally {
       setSaving(false);
-      return;
     }
-
-    resetForm();
-    setModalOpen(false);
-    load();
-    setSaving(false);
   };
 
-  const remove = async (id: number) => {
-    await fetch(`/api/banners/${id}`, { method: "DELETE" });
-    load();
+  const remove = async (id: number, label: string) => {
+    if (!window.confirm(`Удалить баннер «${label || "#" + id}»? Это действие нельзя отменить.`)) return;
+    setError(null);
+    try {
+      const response = await fetch(`/api/banners/${id}`, { method: "DELETE" });
+      if (!response.ok) throw new Error();
+      await load();
+    } catch {
+      setError("Не удалось удалить баннер. Обновите список и повторите попытку.");
+    }
   };
 
   const selectedProduct = products.find(
@@ -279,11 +284,16 @@ export default function BannersPage() {
         ) : (
           items.map((item) => (
             <Card key={item.id} className="flex flex-col gap-4">
-              <img
-                src={item.image_url}
-                alt={item.title_ru}
-                className="h-36 w-full rounded-2xl object-cover"
-              />
+              {item.image_url ? (
+                <Image
+                  src={item.image_url}
+                  alt={item.title_ru}
+                  width={1244}
+                  height={680}
+                  unoptimized
+                  className="h-36 w-full rounded-2xl object-cover"
+                />
+              ) : null}
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <p className="text-lg font-bold text-[var(--ink)]">
@@ -294,7 +304,7 @@ export default function BannersPage() {
                   </p>
                   <p className="mt-2 text-xs text-[var(--muted)]">
                     {item.banner_type === "products"
-                      ? `Акция: ${(item.target_product_ids ?? "").split(",").filter(Boolean).length} товаров`
+                      ? `Акция: ${countLabel((item.target_product_ids ?? "").split(",").filter(Boolean).length, "product")}`
                       : item.banner_type === "product"
                       ? `Товар #${item.target_product_id ?? "—"}`
                       : item.banner_type === "category"
@@ -307,7 +317,7 @@ export default function BannersPage() {
                 </div>
                 <div className="flex flex-col gap-2">
                   <GhostButton onClick={() => startEdit(item)}>Ред.</GhostButton>
-                  <GhostButton onClick={() => remove(item.id)}>Удал.</GhostButton>
+                  <GhostButton onClick={() => remove(item.id, item.title_ru)}>Удал.</GhostButton>
                 </div>
               </div>
             </Card>
@@ -568,6 +578,7 @@ export default function BannersPage() {
               disabled={form.bannerType !== "image" && form.useTargetImage}
               onChange={async (event) => {
                 const file = event.target.files?.[0];
+                event.currentTarget.value = "";
                 if (file) {
                   const reader = new FileReader();
                   reader.onload = () => {
@@ -600,9 +611,12 @@ export default function BannersPage() {
 
         {form.imageUrl ? (
           <div className="mt-4 overflow-hidden rounded-2xl border border-[var(--stroke)]">
-            <img
+            <Image
               src={form.imageUrl}
-              alt="preview"
+              alt={form.titleRu || "Предпросмотр баннера"}
+              width={1244}
+              height={680}
+              unoptimized
               className="h-44 w-full object-cover"
             />
           </div>

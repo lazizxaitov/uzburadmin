@@ -5,6 +5,8 @@ import { maybeAutoSyncPoster } from "@/lib/poster-sync";
 import { maybeAutoSyncIiko } from "@/lib/iiko-sync";
 import { rateLimit, requirePublicApiKey } from "@/lib/public-auth";
 
+import { CATALOG_HEADERS, PRODUCT_FIELDS, VISIBLE_PRODUCT } from "@/lib/catalog-visibility";
+
 export const runtime = "nodejs";
 
 export async function GET() {
@@ -21,9 +23,9 @@ export async function GET() {
   const db = getDb();
   const products = db
     .prepare(
-      `SELECT p.* FROM products p
+      `SELECT ${PRODUCT_FIELDS} FROM products p
        LEFT JOIN categories c ON c.id = p.category_id
-       WHERE p.is_active = 1 AND (p.category_id IS NULL OR c.is_active = 1)
+       WHERE ${VISIBLE_PRODUCT}
        ORDER BY p.is_popular DESC, p.created_at DESC`
     )
     .all();
@@ -72,5 +74,5 @@ export async function GET() {
     };
   });
 
-  return NextResponse.json({ items: enriched });
+  return NextResponse.json({ items: enriched }, { headers: CATALOG_HEADERS });
 }

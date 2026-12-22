@@ -17,13 +17,16 @@ type Category = {
   name_uz: string;
   slug: string;
   image_url?: string | null;
-  sort_order?: number | null;
+  position: number;
   is_active: number;
+  admin_hidden: number;
+  source_active: number;
 };
 
 export default function CategoriesPage() {
   const [items, setItems] = useState<Category[]>([]);
   const [loading, setLoading] = useState(true);
+  const [moving, setMoving] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -37,14 +40,19 @@ export default function CategoriesPage() {
     nameUz: "",
     slug: "",
     imageUrl: "",
-    isActive: true,
   });
 
   const load = () => {
     setLoading(true);
-    fetch("/api/categories")
-      .then((res) => res.json())
-      .then((data) => setItems(data.items ?? []))
+    return fetch("/api/categories")
+      .then((res) => {
+        if (!res.ok) throw new Error();
+        return res.json();
+      })
+      .then((data) => setItems(data.items.map((item: Category, index: number) => ({
+        ...item, position: index + 1,
+      }))))
+      .catch(() => setError("Не удалось загрузить категории"))
       .finally(() => setLoading(false));
   };
 
@@ -61,7 +69,6 @@ export default function CategoriesPage() {
       nameUz: "",
       slug: "",
       imageUrl: "",
-      isActive: true,
     });
   };
 
@@ -73,7 +80,6 @@ export default function CategoriesPage() {
       nameUz: item.name_uz,
       slug: item.slug,
       imageUrl: item.image_url ?? "",
-      isActive: item.is_active === 1,
     });
   };
 
@@ -83,7 +89,7 @@ export default function CategoriesPage() {
     const response = await fetch("/api/upload", { method: "POST", body });
     if (!response.ok) {
       const error = await response.json().catch(() => null);
-      const message = error?.error ?? `Upload failed (${response.status})`;
+      const message = error?.error ?? `Не удалось загрузить файл (${response.status})`;
       throw new Error(message);
     }
     const data = await response.json();
@@ -98,41 +104,44 @@ export default function CategoriesPage() {
       nameUz: form.nameUz,
       slug: form.slug,
       imageUrl: form.imageUrl || null,
-      isActive: form.isActive,
     };
 
-    const response = editingId
-      ? await fetch(`/api/categories/${editingId}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        })
-      : await fetch("/api/categories", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-
-    if (!response.ok) {
-      const data = await response.json().catch(() => null);
-      setError(data?.error ?? "Не удалось сохранить категорию");
+    try {
+      const response = await fetch(editingId ? `/api/categories/${editingId}` : "/api/categories", {
+        method: editingId ? "PUT" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        setError(data?.error ?? "Не удалось сохранить категорию");
+        return;
+      }
+      resetForm();
+      setModalOpen(false);
+      load();
+    } catch {
+      setError("Не удалось сохранить категорию. Проверьте соединение и повторите попытку.");
+    } finally {
       setSaving(false);
-      return;
     }
-
-    resetForm();
-    setModalOpen(false);
-    load();
-    setSaving(false);
   };
 
-  const remove = async (id: number) => {
-    await fetch(`/api/categories/${id}`, { method: "DELETE" });
-    load();
+  const remove = async (id: number, label: string) => {
+    if (!window.confirm(`Удалить категорию «${label || "#" + id}»? Это действие нельзя отменить.`)) return;
+    setError(null);
+    try {
+      const response = await fetch(`/api/categories/${id}`, { method: "DELETE" });
+      if (!response.ok) throw new Error();
+      await load();
+    } catch {
+      setError("Не удалось удалить категорию. Обновите список и повторите попытку.");
+    }
   };
 
   const toggleCategoryVisibility = async (item: Category) => {
-    await fetch(`/api/categories/${item.id}`, {
+    setError(null);
+    const response = await fetch(`/api/categories/${item.id}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -140,68 +149,33 @@ export default function CategoriesPage() {
         nameUz: item.name_uz,
         slug: item.slug,
         imageUrl: item.image_url ?? null,
-        sortOrder: Number(item.sort_order ?? 0),
-        isActive: item.is_active !== 1,
+        isActive: !!item.admin_hidden,
       }),
-    });
+    }).catch(() => null);
+    if (!response?.ok) setError("Не удалось изменить видимость категории");
     load();
   };
 
-  const moveCategory = async (id: number, direction: "up" | "down") => {
-    const index = items.findIndex((item) => item.id === id);
-    if (index < 0) return;
-    const targetIndex = direction === "up" ? index - 1 : index + 1;
-    if (targetIndex < 0 || targetIndex >= items.length) return;
-
-    const current = items[index];
-    const target = items[targetIndex];
-    const currentOrder = Number(current.sort_order ?? 0);
-    const targetOrder = Number(target.sort_order ?? 0);
-
-    await Promise.all([
-      fetch(`/api/categories/${current.id}`, {
-        method: "PUT",
+  const moveCategory = async (id: number, position: number) => {
+    if (moving || position < 1 || position > items.length || !Number.isInteger(position)) return;
+    setMoving(true);
+    setError(null);
+    try {
+      const response = await fetch("/api/categories", {
+        method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          nameRu: current.name_ru,
-          nameUz: current.name_uz,
-          slug: current.slug,
-          imageUrl: current.image_url ?? null,
-          sortOrder: targetOrder,
-        }),
-      }),
-      fetch(`/api/categories/${target.id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          nameRu: target.name_ru,
-          nameUz: target.name_uz,
-          slug: target.slug,
-          imageUrl: target.image_url ?? null,
-          sortOrder: currentOrder,
-        }),
-      }),
-    ]);
-
-    load();
-  };
-
-
-  const updateSortOrder = async (id: number, value: number) => {
-    const item = items.find((cat) => cat.id === id);
-    if (!item) return;
-    await fetch(`/api/categories/${id}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        nameRu: item.name_ru,
-        nameUz: item.name_uz,
-        slug: item.slug,
-        imageUrl: item.image_url ?? null,
-        sortOrder: value,
-      }),
-    });
-    load();
+        body: JSON.stringify({ id, position, before: items.map(item => item.id) }),
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        setError(data?.error ?? "Не удалось изменить порядок категорий");
+      }
+    } catch {
+      setError("Не удалось изменить порядок категорий. Проверьте соединение.");
+    } finally {
+      await load();
+      setMoving(false);
+    }
   };
 
   const filteredItems = items.filter((item) => {
@@ -309,41 +283,54 @@ export default function CategoriesPage() {
                     <span>ID: {item.id}</span>
                     <span>slug: {item.slug}</span>
                     <span>
-                      {item.is_active === 1 ? "Активна" : "Скрыта"}
+                      {item.admin_hidden ? "Скрыта" : item.source_active ? "Активна" : "Недоступна в POS"}
                     </span>
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 md:justify-end">
-                  <GhostButton onClick={() => moveCategory(item.id, "up")}>
+                  <GhostButton
+                    aria-label={`Поднять ${item.name_ru}`}
+                    disabled={moving || item.position === 1}
+                    onClick={() => moveCategory(item.id, item.position - 1)}
+                  >
                     ↑
                   </GhostButton>
-                  <GhostButton onClick={() => moveCategory(item.id, "down")}>
+                  <GhostButton
+                    aria-label={`Опустить ${item.name_ru}`}
+                    disabled={moving || item.position === items.length}
+                    onClick={() => moveCategory(item.id, item.position + 1)}
+                  >
                     ↓
                   </GhostButton>
                   <input
+                    key={item.position}
+                    aria-label={`Позиция ${item.name_ru}`}
                     type="number"
-                    value={item.sort_order ?? 0}
-                    onChange={(event) => {
-                      const value = Number(event.target.value);
-                      setItems((prev) =>
-                        prev.map((cat) =>
-                          cat.id === item.id ? { ...cat, sort_order: value } : cat
-                        )
-                      );
+                    disabled={moving}
+                    min={1}
+                    max={items.length}
+                    defaultValue={item.position}
+                    onKeyDown={event => {
+                      if (event.key === "Enter") event.currentTarget.blur();
                     }}
-                    onBlur={(event) => {
-                      const value = Number(event.target.value);
-                      if (Number.isFinite(value)) {
-                        updateSortOrder(item.id, value);
+                    onBlur={event => {
+                      const field = event.currentTarget;
+                      const next = field.valueAsNumber;
+                      if (!field.validity.valid || !Number.isInteger(next)) {
+                        field.value = String(item.position);
+                        setError(`Укажите позицию от 1 до ${items.length}`);
+                      } else if (next !== item.position) {
+                        field.value = String(item.position);
+                        void moveCategory(item.id, next);
                       }
                     }}
                     className="h-9 w-20 rounded-2xl border border-[var(--stroke)] bg-white px-2 text-sm"
                   />
                   <GhostButton onClick={() => toggleCategoryVisibility(item)}>
-                    {item.is_active === 1 ? "Скрыть" : "Показать"}
+                    {item.admin_hidden ? "Показать" : "Скрыть"}
                   </GhostButton>
                   <GhostButton onClick={() => startEdit(item)}>Ред.</GhostButton>
-                  <GhostButton onClick={() => remove(item.id)}>Удал.</GhostButton>
+                  <GhostButton onClick={() => remove(item.id, item.name_ru)}>Удал.</GhostButton>
                 </div>
               </div>
             ))}
@@ -414,6 +401,7 @@ export default function CategoriesPage() {
               accept="image/*"
               onChange={async (event) => {
                 const file = event.target.files?.[0];
+                event.currentTarget.value = "";
                 if (file) {
                   const reader = new FileReader();
                   reader.onload = () => {
