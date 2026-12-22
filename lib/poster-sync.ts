@@ -310,6 +310,8 @@ export async function runPosterSync(): Promise<PosterSyncResult> {
         const categories = (await fetchPosterCategories(poster)) ?? [];
         const importedPosterIds: string[] = [];
 
+        // The admin uploader always stores /uploads/...; Poster URLs are absolute.
+        // Match at write time so an upload during the fetch also wins.
         const upsertCategory = db.prepare(`
           INSERT INTO categories (
             poster_id, name_ru, name_uz, slug, image_url, sort_order, source_active, is_active, synced_from_poster, created_at, updated_at
@@ -318,7 +320,8 @@ export async function runPosterSync(): Promise<PosterSyncResult> {
             name_ru = excluded.name_ru,
             name_uz = excluded.name_uz,
             slug = excluded.slug,
-            image_url = COALESCE(NULLIF(excluded.image_url, ''), categories.image_url),
+            image_url = CASE WHEN categories.image_url LIKE '/uploads/%' THEN categories.image_url
+              ELSE COALESCE(NULLIF(excluded.image_url, ''), categories.image_url) END,
             sort_order = excluded.sort_order,
             source_active = excluded.source_active,
             is_active = excluded.source_active AND NOT categories.admin_hidden,
@@ -346,7 +349,7 @@ export async function runPosterSync(): Promise<PosterSyncResult> {
             nameRu || nameUz,
             nameUz || nameRu,
             `${slugify(nameRu || nameUz)}-${posterId}`,
-            extractProductImages(raw)[0] || null,
+            poster.import_images === 1 ? extractProductImages(raw)[0] || null : null,
             toNumber(raw.sort_order ?? raw.sortOrder ?? raw.pos, 0),
             available, available,
             now,

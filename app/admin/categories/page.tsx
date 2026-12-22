@@ -99,11 +99,13 @@ export default function CategoriesPage() {
   const submit = async () => {
     setSaving(true);
     setError(null);
+    const original = items.find(item => item.id === editingId);
     const payload = {
       nameRu: form.nameRu,
       nameUz: form.nameUz,
       slug: form.slug,
-      imageUrl: form.imageUrl || null,
+      imageUrl: original && form.imageUrl === (original.image_url ?? "")
+        ? undefined : form.imageUrl || null,
     };
 
     try {
@@ -142,15 +144,9 @@ export default function CategoriesPage() {
   const toggleCategoryVisibility = async (item: Category) => {
     setError(null);
     const response = await fetch(`/api/categories/${item.id}`, {
-      method: "PUT",
+      method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        nameRu: item.name_ru,
-        nameUz: item.name_uz,
-        slug: item.slug,
-        imageUrl: item.image_url ?? null,
-        isActive: !!item.admin_hidden,
-      }),
+      body: JSON.stringify({ isActive: !!item.admin_hidden }),
     }).catch(() => null);
     if (!response?.ok) setError("Не удалось изменить видимость категории");
     load();

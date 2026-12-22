@@ -139,8 +139,8 @@ function getSettings() {
 }
 
 /**
- * Зеркало только для записей iiko, кроме явно скрытых оператором позиций. Для них
- * сохраняем запрет и идентификатор даже при временном исчезновении.
+ * Скрытые позиции и категории с ручным порядком или фото сохраняют локальный
+ * идентификатор, даже когда временно отсутствуют во внешнем меню.
  * Если iiko вернул пустой список — ничего не удаляем (защита от сбоя).
  */
 function removeMissing(table: "categories" | "products", ids: string[]) {
@@ -151,12 +151,14 @@ function removeMissing(table: "categories" | "products", ids: string[]) {
     AND synced_from_poster = 0 AND NULLIF(poster_id, '') IS NULL
     AND iiko_id NOT IN (${placeholders})`;
   const db = getDb();
-  // Retain an operator's hide and the stable POS ID across temporary absence.
+  const retain = table === "categories"
+    ? "(admin_hidden = 1 OR admin_position IS NOT NULL OR COALESCE(image_url, '') <> '')"
+    : "admin_hidden = 1";
   db.transaction(() => {
     db.prepare(`UPDATE ${table} SET source_active = 0, is_active = 0, updated_at = ?
-      WHERE admin_hidden = 1 AND ${missing}`).run(nowIso(), ...ids);
+      WHERE ${retain} AND ${missing}`).run(nowIso(), ...ids);
     db.prepare(`DELETE FROM ${table} WHERE ${missing}
-      AND admin_hidden = 0`).run(...ids);
+      AND NOT (${retain})`).run(...ids);
   })();
 }
 
@@ -363,15 +365,15 @@ export async function runIikoSync(): Promise<IikoSyncResult> {
 
       if (settings.import_categories === 1) {
         const importedIds: string[] = [];
+        // The group feed supplies no category photo. Leave existing uploads alone.
         const upsert = db.prepare(`
           INSERT INTO categories (
-            iiko_id, name_ru, name_uz, slug, image_url, sort_order, source_active, is_active,
+            iiko_id, name_ru, name_uz, slug, sort_order, source_active, is_active,
             synced_from_iiko, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
           ON CONFLICT(iiko_id) DO UPDATE SET
             name_ru = excluded.name_ru,
             name_uz = excluded.name_uz,
-            image_url = excluded.image_url,
             sort_order = excluded.sort_order,
             source_active = excluded.source_active,
             is_active = excluded.source_active AND NOT categories.admin_hidden,
@@ -390,7 +392,6 @@ export async function runIikoSync(): Promise<IikoSyncResult> {
             name,
             name,
             `${slugify(name)}-${id.slice(0, 8)}`,
-            null,
             index,
             available, available,
             now,
