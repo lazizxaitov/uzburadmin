@@ -474,6 +474,12 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_modifier_options_group ON modifier_options(group_id, sort_order);
 `);
+// Правила группы заданы вручную в админке — синхронизация iiko их не перезаписывает.
+ensureColumn("modifier_groups", "manual_rules", "INTEGER NOT NULL DEFAULT 0");
+// Скрытая группа: покупатель её не видит, опции добавляются только автоматически (например, коробки).
+ensureColumn("modifier_groups", "is_hidden", "INTEGER NOT NULL DEFAULT 0");
+// Когда опция добавляется автоматически: JSON ["always" | "o:<id опции>" | "p:<id размера>"].
+ensureColumn("modifier_options", "auto_triggers", "TEXT NOT NULL DEFAULT ''");
 
 const now = new Date().toISOString();
 

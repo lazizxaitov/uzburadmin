@@ -8,7 +8,12 @@ import {
   type BranchResolution,
 } from "@/lib/branches";
 import { validateDelivery } from "@/lib/delivery-validation";
-import { loadModifierGroups, modifierPriceForSize, type OrderItemOptions } from "@/lib/product-modifiers";
+import {
+  isAutoTriggered,
+  loadModifierGroups,
+  modifierPriceForSize,
+  type OrderItemOptions,
+} from "@/lib/product-modifiers";
 
 export type OrderItemInput = {
   productId: number;
@@ -258,6 +263,26 @@ export function preparePublicOrder(body: unknown):
         return { ok: false, status: 400, error: `Опция товара «${product.title_ru}» больше недоступна, обновите корзину` };
       }
     }
+    // Скрытые группы покупатель не выбирает — их опции добавляются только автоматически.
+    for (const group of groups) {
+      if (group.is_hidden !== 1) continue;
+      for (const option of group.options) selected.delete(option.id);
+    }
+    // Автодобавление (например, коробка под размер пиццы). Несколько проходов — для цепочек.
+    for (let pass = 0; pass < 3; pass += 1) {
+      const chosen = new Set(selected.keys());
+      let added = false;
+      for (const group of groups) {
+        for (const option of group.options) {
+          if (selected.has(option.id)) continue;
+          if (isAutoTriggered(option, options.portion?.id ?? null, chosen)) {
+            selected.set(option.id, 1);
+            added = true;
+          }
+        }
+      }
+      if (!added) break;
+    }
     let modifiersPrice = 0;
     for (const group of groups) {
       const units: number[] = [];
@@ -282,14 +307,14 @@ export function preparePublicOrder(body: unknown):
         });
         titleParts.push(qty > 1 ? `${option.name_ru} ×${qty}` : option.name_ru);
       }
-      if (groupQty < group.min_qty) {
+      if (group.is_hidden !== 1 && groupQty < group.min_qty) {
         return {
           ok: false,
           status: 400,
           error: `Для «${product.title_ru}» выберите: ${group.name_ru}`,
         };
       }
-      if (groupQty > group.max_qty) {
+      if (group.is_hidden !== 1 && groupQty > group.max_qty) {
         return { ok: false, status: 400, error: `«${group.name_ru}»: можно выбрать не больше ${group.max_qty}` };
       }
       // Бесплатное количество в группе — самые дешёвые единицы не оплачиваются.

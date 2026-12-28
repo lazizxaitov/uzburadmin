@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 import { getDb } from "@/lib/db";
 import { maybeAutoSyncPoster } from "@/lib/poster-sync";
 import { maybeAutoSyncIiko } from "@/lib/iiko-sync";
-import { loadModifierGroups, modifierPriceForSize } from "@/lib/product-modifiers";
+import { loadModifierGroups, modifierPriceForSize, parseAutoTriggers } from "@/lib/product-modifiers";
 import { rateLimit, requirePublicApiKey } from "@/lib/public-auth";
 import { resolvePublicUrl } from "@/lib/public-url";
 
@@ -91,6 +91,8 @@ export async function GET() {
       min_qty: group.min_qty,
       max_qty: group.max_qty,
       free_qty: group.free_qty,
+      is_hidden: group.is_hidden === 1,
+      manual_rules: group.manual_rules === 1,
       options: group.options.map((option) => ({
         id: option.id,
         name_ru: option.name_ru,
@@ -98,6 +100,8 @@ export async function GET() {
         price: option.price,
         max_qty: option.max_qty,
         default_qty: option.default_qty,
+        // Когда опция добавляется сама: "always", "o:<id опции>", "p:<id размера>".
+        auto_triggers: parseAutoTriggers(option.auto_triggers),
         // Цена модификатора для каждого размера товара: { portionId: цена }.
         portion_prices: Object.fromEntries(
           portionRows

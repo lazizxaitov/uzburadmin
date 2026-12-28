@@ -850,6 +850,7 @@ export default function ProductsPage() {
           syncedFromIiko={
             items.find((item) => item.id === editingId)?.synced_from_iiko === 1
           }
+          portions={form.portionOptions.map((option) => ({ id: option.id, label: option.labelRu }))}
         />
 
         <div className="mt-4">

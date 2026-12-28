@@ -13,6 +13,8 @@ export type ModifierOption = {
   is_active: number;
   /** JSON { iikoSizeId: цена } — цена модификатора для конкретного размера товара. */
   size_prices: string;
+  /** JSON ["always" | "o:<id опции>" | "p:<id размера>"] — когда опция добавляется сама. */
+  auto_triggers: string;
 };
 
 export type ModifierGroup = {
@@ -23,6 +25,8 @@ export type ModifierGroup = {
   min_qty: number;
   max_qty: number;
   free_qty: number;
+  manual_rules: number;
+  is_hidden: number;
   options: ModifierOption[];
 };
 
@@ -35,6 +39,9 @@ export type ModifierGroupInput = {
   minQty: number;
   maxQty: number;
   freeQty?: number;
+  /** Мин./макс. заданы вручную — не перезаписывать при синхронизации. */
+  manualRules?: boolean;
+  isHidden?: boolean;
   options: Array<{
     id?: number | null;
     iikoId?: string;
@@ -45,8 +52,36 @@ export type ModifierGroupInput = {
     defaultQty?: number;
     isActive?: boolean;
     sizePrices?: Record<string, number>;
+    autoTriggers?: string[];
   }>;
 };
+
+/** Разбирает условия автодобавления опции. */
+export function parseAutoTriggers(raw: unknown): string[] {
+  let list: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      list = raw ? JSON.parse(raw) : [];
+    } catch {
+      list = [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  return [...new Set(list.map((item) => String(item).trim()).filter((item) => /^(always|o:\d+|p:\d+)$/.test(item)))];
+}
+
+/** Срабатывает ли автодобавление опции при выбранных размере и опциях. */
+export function isAutoTriggered(
+  option: Pick<ModifierOption, "auto_triggers">,
+  portionId: number | null | undefined,
+  selectedOptionIds: Set<number>,
+) {
+  return parseAutoTriggers(option.auto_triggers).some((trigger) => {
+    if (trigger === "always") return true;
+    const id = Number(trigger.slice(2));
+    return trigger.startsWith("p:") ? portionId === id : selectedOptionIds.has(id);
+  });
+}
 
 function int(value: unknown, fallback = 0) {
   const number = Number(value);
@@ -120,6 +155,7 @@ export function parseModifierGroupsInput(raw: unknown): ModifierGroupInput[] {
             maxQty: Math.max(1, int(item.maxQty, 1)),
             defaultQty: Math.max(0, int(item.defaultQty)),
             isActive: item.isActive !== false,
+            autoTriggers: parseAutoTriggers(item.autoTriggers),
           };
         })
         .filter((item): item is NonNullable<typeof item> => item !== null);
@@ -133,6 +169,8 @@ export function parseModifierGroupsInput(raw: unknown): ModifierGroupInput[] {
         minQty,
         maxQty,
         freeQty: Math.max(0, int(record.freeQty)),
+        manualRules: record.manualRules === true,
+        isHidden: record.isHidden === true,
         options,
       };
     })
@@ -162,24 +200,32 @@ export function saveModifierGroups(
   );
 
   const insertGroup = db.prepare(`
-    INSERT INTO modifier_groups (product_id, iiko_group_id, name_ru, name_uz, min_qty, max_qty, free_qty, sort_order)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO modifier_groups (product_id, iiko_group_id, name_ru, name_uz, min_qty, max_qty, free_qty, sort_order, manual_rules, is_hidden)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const updateGroup = db.prepare(`
     UPDATE modifier_groups
-    SET iiko_group_id = ?, name_ru = ?, ${nameUzSql}, min_qty = ?, max_qty = ?, free_qty = ?, sort_order = ?
+    SET iiko_group_id = ?, name_ru = ?, ${nameUzSql},
+        ${fromSync
+          // При синхронизации ручные правила, скрытие и сортировка остаются как в админке.
+          ? `min_qty = CASE WHEN manual_rules = 1 THEN min_qty ELSE ? END,
+             max_qty = CASE WHEN manual_rules = 1 THEN max_qty ELSE ? END,
+             free_qty = CASE WHEN manual_rules = 1 THEN free_qty ELSE ? END,
+             sort_order = ?, manual_rules = manual_rules + 0 * ?, is_hidden = is_hidden + 0 * ?`
+          : "min_qty = ?, max_qty = ?, free_qty = ?, sort_order = ?, manual_rules = ?, is_hidden = ?"}
     WHERE id = ?
   `);
   const selectOptions = db.prepare("SELECT id, iiko_id FROM modifier_options WHERE group_id = ?");
   const insertOption = db.prepare(`
-    INSERT INTO modifier_options (group_id, iiko_id, name_ru, name_uz, price, max_qty, default_qty, is_active, sort_order, size_prices)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO modifier_options (group_id, iiko_id, name_ru, name_uz, price, max_qty, default_qty, is_active, sort_order, size_prices, auto_triggers)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const updateOption = db.prepare(`
     UPDATE modifier_options
     SET iiko_id = ?, name_ru = ?, ${nameUzSql}, price = ?, max_qty = ?, default_qty = ?,
         is_active = ${fromSync ? "is_active + 0 * ?" : "?"}, sort_order = ?,
-        size_prices = ${fromSync ? "?" : "CASE WHEN ? IS NULL THEN size_prices ELSE size_prices END"}
+        size_prices = ${fromSync ? "?" : "CASE WHEN ? IS NULL THEN size_prices ELSE size_prices END"},
+        auto_triggers = ${fromSync ? "auto_triggers || substr(?, 1, 0)" : "?"}
     WHERE id = ?
   `);
 
@@ -198,6 +244,8 @@ export function saveModifierGroups(
       group.maxQty,
       group.freeQty ?? 0,
       groupIndex,
+      group.manualRules ? 1 : 0,
+      group.isHidden ? 1 : 0,
     ] as const;
     if (groupId) {
       updateGroup.run(...values, groupId);
@@ -229,6 +277,7 @@ export function saveModifierGroups(
         optionIndex,
         // Цены по размерам приходят только из iiko; ручное сохранение их не трогает.
         option.sizePrices && Object.keys(option.sizePrices).length ? JSON.stringify(option.sizePrices) : "",
+        option.autoTriggers?.length ? JSON.stringify(option.autoTriggers) : "",
       ] as const;
       if (optionId) {
         updateOption.run(...optionValues, optionId);
