@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 
 import { getSession } from "@/lib/auth";
 import { getDb } from "@/lib/db";
+import { COUNTED_ORDER } from "@/lib/order-totals";
 
 export const runtime = "nodejs";
 
@@ -18,21 +19,19 @@ export async function GET() {
   }
 
   const db = getDb();
-  const now = new Date();
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const startOfWeek = new Date(startOfToday);
-  startOfWeek.setDate(startOfWeek.getDate() - 6);
-  const startOfMonth = new Date(startOfToday);
-  startOfMonth.setDate(startOfMonth.getDate() - 29);
+  // All report windows and chart buckets use Tashkent civil days (UTC+05).
+  const day = "date(o.created_at, '+5 hours')";
+  const todayKey = db.prepare("SELECT date('now', '+5 hours')").pluck().get() as string;
+  const windowSql = `${day} BETWEEN date(?, ?) AND ?`;
+  const period = (days: number) => [todayKey, `-${days - 1} days`, todayKey];
 
   const getPeriodMetrics = db.prepare(`
     SELECT
       COUNT(1) as orders,
       COALESCE(SUM(total), 0) as revenue,
       COALESCE(AVG(total), 0) as avgTicket
-    FROM orders
-    WHERE created_at >= ?
-      AND status != 'cancelled'
+    FROM orders o
+    WHERE ${windowSql} AND ${COUNTED_ORDER}
   `);
 
   const mapPeriod = (value: unknown): PeriodMetrics => {
@@ -46,9 +45,9 @@ export async function GET() {
     };
   };
 
-  const today = mapPeriod(getPeriodMetrics.get(startOfToday.toISOString()));
-  const week = mapPeriod(getPeriodMetrics.get(startOfWeek.toISOString()));
-  const month = mapPeriod(getPeriodMetrics.get(startOfMonth.toISOString()));
+  const today = mapPeriod(getPeriodMetrics.get(...period(1)));
+  const week = mapPeriod(getPeriodMetrics.get(...period(7)));
+  const month = mapPeriod(getPeriodMetrics.get(...period(30)));
 
   const topProducts = db.prepare(`
     SELECT
@@ -57,13 +56,13 @@ export async function GET() {
       SUM(oi.total) as revenue
     FROM order_items oi
     INNER JOIN orders o ON o.id = oi.order_id
-    WHERE o.created_at >= ?
-      AND o.status != 'cancelled'
+    WHERE ${windowSql}
+      AND ${COUNTED_ORDER}
     GROUP BY oi.title
     HAVING SUM(oi.quantity) > 0
     ORDER BY quantity DESC, revenue DESC, title ASC
     LIMIT 5
-  `).all(startOfMonth.toISOString()) as Array<{
+  `).all(...period(30)) as Array<{
     title: string;
     quantity: number;
     revenue: number;
@@ -76,13 +75,13 @@ export async function GET() {
       SUM(oi.total) as revenue
     FROM order_items oi
     INNER JOIN orders o ON o.id = oi.order_id
-    WHERE o.created_at >= ?
-      AND o.status != 'cancelled'
+    WHERE ${windowSql}
+      AND ${COUNTED_ORDER}
     GROUP BY oi.title
     HAVING SUM(oi.quantity) > 0
     ORDER BY quantity ASC, revenue ASC, title ASC
     LIMIT 5
-  `).all(startOfMonth.toISOString()) as Array<{
+  `).all(...period(30)) as Array<{
     title: string;
     quantity: number;
     revenue: number;
@@ -90,15 +89,14 @@ export async function GET() {
 
   const trendRows = db.prepare(`
     SELECT
-      substr(created_at, 1, 10) as day,
+      ${day} as day,
       COUNT(1) as orders,
       COALESCE(SUM(total), 0) as revenue
-    FROM orders
-    WHERE created_at >= ?
-      AND status != 'cancelled'
-    GROUP BY substr(created_at, 1, 10)
+    FROM orders o
+    WHERE ${windowSql} AND ${COUNTED_ORDER}
+    GROUP BY ${day}
     ORDER BY day ASC
-  `).all(startOfWeek.toISOString()) as Array<{
+  `).all(...period(7)) as Array<{
     day: string;
     orders: number;
     revenue: number;

@@ -91,8 +91,11 @@ async function getCroppedFile(
   });
 }
 
-export default function ImageCropper({
-  open,
+export default function ImageCropper(props: Props) {
+  return props.open ? <CropDialog {...props} /> : null;
+}
+
+function CropDialog({
   imageSrc,
   aspect,
   title,
@@ -142,12 +145,10 @@ export default function ImageCropper({
     [aspect]
   );
 
-  if (!open) return null;
-
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center px-6 py-10">
-      <div className="absolute inset-0 bg-black/30 backdrop-blur-sm" onClick={onCancel} />
-      <div className="relative z-10 w-full max-w-3xl rounded-3xl border border-[var(--stroke)] bg-[var(--surface)] p-6 shadow-[var(--shadow)]">
+      <div className="absolute inset-0 bg-black/30 backdrop-blur-sm" onClick={saving ? undefined : onCancel} />
+      <div className="relative z-10 max-h-full w-full max-w-3xl overflow-y-auto rounded-3xl border border-[var(--stroke)] bg-[var(--surface)] p-6 shadow-[var(--shadow)]">
         <div className="mb-4 flex items-center justify-between">
           <div>
             <h3 className="text-lg font-extrabold text-[var(--ink)]">{title}</h3>
@@ -160,7 +161,7 @@ export default function ImageCropper({
               </p>
             ) : null}
           </div>
-          <GhostButton onClick={onCancel}>Закрыть</GhostButton>
+          <GhostButton disabled={saving} onClick={onCancel}>Закрыть</GhostButton>
         </div>
 
         <div className="relative h-[380px] w-full overflow-hidden rounded-3xl bg-black/80">
@@ -195,7 +196,7 @@ export default function ImageCropper({
 
         <div className="mt-6 flex flex-wrap gap-3">
           <PrimaryButton
-            disabled={saving}
+            disabled={saving || !croppedAreaPixels}
             onClick={async () => {
               if (!croppedAreaPixels) return;
               setSaving(true);
@@ -211,7 +212,8 @@ export default function ImageCropper({
                 await onConfirm(file);
               } catch (err) {
                 const message =
-                  err instanceof Error ? err.message : "Ошибка сохранения";
+                  err instanceof TypeError ? "Не удалось загрузить фото. Проверьте соединение."
+                    : err instanceof Error ? err.message : "Ошибка сохранения";
                 setError(message);
               } finally {
                 setSaving(false);
@@ -220,7 +222,7 @@ export default function ImageCropper({
           >
             {saving ? "Сохраняю..." : "Обрезать"}
           </PrimaryButton>
-          <GhostButton onClick={onCancel}>Отмена</GhostButton>
+          <GhostButton disabled={saving} onClick={onCancel}>Отмена</GhostButton>
         </div>
         {error ? (
           <p className="mt-3 text-sm font-semibold text-red-600">{error}</p>

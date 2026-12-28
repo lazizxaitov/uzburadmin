@@ -1,38 +1,11 @@
 "use client";
 
+import { statusLabels } from "@/lib/staff-labels";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 
-type OrderItem = {
-  title: string;
-  price: number;
-  quantity: number;
-  total: number;
-};
+import { matchesOrder, useCashierOrders } from "./use-cashier-orders";
 
-type Order = {
-  id: number;
-  customer_name: string;
-  customer_phone: string;
-  status: string;
-  address_text: string;
-  branch_name?: string;
-  total: number;
-  payment_method: string | null;
-  poster_sync_status: string | null;
-  poster_sync_error: string | null;
-  created_at: string;
-  delivered_at: string | null;
-  canceled_at: string | null;
-  cancel_reason: string | null;
-  items: OrderItem[];
-};
-
-const statusLabels: Record<string, string> = {
-  delivered: "Доставлен",
-  canceled: "Отклонен",
-};
 
 function formatMoney(value: number) {
   return new Intl.NumberFormat("ru-RU").format(value) + " сум";
@@ -46,6 +19,7 @@ function formatDate(value: string | null) {
     day: "2-digit",
     month: "2-digit",
     year: "numeric",
+    timeZone: "Asia/Tashkent",
     hour: "2-digit",
     minute: "2-digit",
   });
@@ -86,39 +60,37 @@ function PosterSyncBadge({
 }
 
 export default function CashierHistory() {
-  const router = useRouter();
-  const [orders, setOrders] = useState<Order[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { orders, loading, failed, updated, refresh } = useCashierOrders();
+  const [confirming, setConfirming] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function receiveCash(id: number) {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const response = await fetch(`/api/cashier/orders/${id}`, {
+        method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "confirm_cash" }),
+      });
+      if (!response.ok) throw new Error();
+      setConfirming(null);
+      refresh();
+    } catch {
+      setError("Не удалось подтвердить оплату. Обновите заказ и повторите.");
+    } finally {
+      setBusy(false);
+    }
+  }
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("all");
-
-  const load = async () => {
-    setLoading(true);
-    const response = await fetch("/api/cashier/orders", { cache: "no-store" });
-    if (response.status === 401) {
-      router.push("/cashier/login");
-      return;
-    }
-    const data = await response.json().catch(() => null);
-    setOrders(data?.items ?? []);
-    setLoading(false);
-  };
-
-  useEffect(() => {
-    load();
-  }, []);
 
   const filtered = useMemo(() => {
     const normalized = query.trim().toLowerCase();
     return orders
       .filter((item) => item.status === "delivered" || item.status === "canceled")
       .filter((item) => (status === "all" ? true : item.status === status))
-      .filter((item) => {
-        if (!normalized) return true;
-        return `${item.id} ${item.customer_name} ${item.customer_phone}`
-          .toLowerCase()
-          .includes(normalized);
-      });
+      .filter(item => matchesOrder(item, normalized));
   }, [orders, query, status]);
 
   return (
@@ -139,7 +111,7 @@ export default function CashierHistory() {
               Активные заказы
             </Link>
             <button
-              onClick={load}
+              onClick={refresh}
               className="rounded-2xl bg-[var(--brand-strong)] px-4 py-3 text-sm font-bold text-white shadow-[var(--shadow-soft)]"
             >
               Обновить
@@ -165,7 +137,13 @@ export default function CashierHistory() {
           </select>
         </div>
 
-        {loading ? (
+        {failed && (
+          <div role="alert" className="rounded-2xl bg-amber-50 p-4 text-amber-950">
+            Не удалось обновить заказы. {updated && `Показаны данные на ${updated}.`}
+            <button type="button" disabled={loading} className="ml-3 font-bold underline" onClick={refresh}>Повторить</button>
+          </div>
+        )}
+        {failed && !updated ? null : loading ? (
           <div className="rounded-3xl border border-[var(--stroke)] bg-[var(--surface)] p-8 text-sm text-[var(--muted)] shadow-[var(--shadow)]">
             Загрузка истории...
           </div>
@@ -184,6 +162,7 @@ export default function CashierHistory() {
                   <div>
                     <p className="text-xs font-semibold uppercase tracking-[0.15em] text-[var(--muted)]">
                       Заказ #{order.id}
+                      {order.external_id && <span className="block mt-1 break-all tracking-normal">{order.external_id}</span>}
                     </p>
                     <h2 className="mt-2 text-2xl font-extrabold text-[var(--ink)]">
                       {statusLabels[order.status] ?? order.status}
@@ -207,7 +186,27 @@ export default function CashierHistory() {
                   <p><b>Телефон:</b> {order.customer_phone || "—"}</p>
                   {order.branch_name ? <p><b>Филиал:</b> {order.branch_name}</p> : null}
                   <p><b>Адрес:</b> {order.address_text || "Самовывоз"}</p>
-                  <p><b>Оплата:</b> {order.payment_method || "—"}</p>
+                  {order.items.map((item, index) => (
+                    <p key={index}>{item.title} × {item.quantity} · {formatMoney(item.total)}</p>
+                  ))}
+                  <p><b>Оплата:</b> {order.payment_method === "cash"
+                    ? (order.payment_status === "paid" ? "Наличные приняты" : "Наличные не подтверждены")
+                    : order.payment_method || "—"} {order.cash_received_at && formatDate(order.cash_received_at)}</p>
+                  {order.status === "delivered" && order.payment_method === "cash" &&
+                    ["", "pending"].includes(order.payment_status ?? "") && (
+                    confirming === order.id ? (
+                      <div className="space-y-2">
+                        <p>Получено наличными {formatMoney(order.total)} за заказ #{order.id}?</p>
+                        <button disabled={busy} className="rounded-xl bg-[var(--brand-strong)] px-3 py-2 text-white"
+                          onClick={() => receiveCash(order.id)}>Подтвердить получение</button>
+                        <button disabled={busy} className="ml-3" onClick={() => setConfirming(null)}>Назад</button>
+                        {error && <p role="alert" className="text-red-700">{error}</p>}
+                      </div>
+                    ) : (
+                      <button className="rounded-xl border border-[var(--stroke)] bg-white px-3 py-2 font-semibold"
+                        disabled={busy} onClick={() => { setError(""); setConfirming(order.id); }}>Принять наличные</button>
+                    )
+                  )}
                   {order.status === "delivered" ? (
                     <p><b>Доставлен:</b> {formatDate(order.delivered_at)}</p>
                   ) : null}

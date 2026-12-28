@@ -1,6 +1,8 @@
 import "server-only";
 
 import { getDb, nowIso } from "@/lib/db";
+import { settleStock } from "./order-stock";
+import { COUNTED_ORDER } from "@/lib/order-totals";
 
 /**
  * Статусы заказа Uzbur (по порядку):
@@ -94,7 +96,7 @@ export function applyOrderStatus(
   `).get(orderId) as OrderRow | undefined;
   if (!order) return { ok: false, error: "Заказ не найден" };
 
-  const current = isOrderStatus(order.status) ? order.status : "new";
+  const current = order.status === "cancelled" ? "canceled" : isOrderStatus(order.status) ? order.status : "new";
   if (iikoStatus !== undefined) {
     db.prepare("UPDATE orders SET iiko_status = ? WHERE id = ?").run(iikoStatus, orderId);
   }
@@ -127,6 +129,19 @@ export function applyOrderStatus(
 
   db.transaction(() => {
     db.prepare(`UPDATE orders SET ${fields.join(", ")} WHERE id = ?`).run(...values, orderId);
+    if (order.external_id && (nextStatus === "canceled" || nextStatus === "delivered")) {
+      settleStock(order.external_id, nextStatus);
+    }
+    if (nextStatus === "canceled" && order.customer_phone) {
+      // Reconcile in the same transaction for both cashier and POS cancellations.
+      db.prepare(`
+        UPDATE customers SET (total_orders, total_spent) = (
+          SELECT COUNT(*), COALESCE(SUM(o.total), 0)
+          FROM orders o WHERE o.customer_phone = ? AND ${COUNTED_ORDER}
+        ), updated_at = ?
+        WHERE phone = ?
+      `).run(order.customer_phone, now, order.customer_phone);
+    }
     if (nextStatus === "delivered") creditBonus(order, now);
   })();
 

@@ -14,21 +14,6 @@ export function normalizePhone(value: unknown) {
   return `+${digits}`;
 }
 
-export function hashCustomerPassword(password: string) {
-  const salt = crypto.randomBytes(16).toString("hex");
-  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
-  return `${salt}:${derived}`;
-}
-
-export function verifyCustomerPassword(hash: string, password: string) {
-  const [salt, stored] = hash.split(":");
-  if (!salt || !stored) return false;
-  const derived = crypto.scryptSync(password, salt, 64);
-  const storedBuffer = Buffer.from(stored, "hex");
-  if (storedBuffer.length !== derived.length) return false;
-  return crypto.timingSafeEqual(storedBuffer, derived);
-}
-
 export function createCustomerSession(customerId: number) {
   const db = getDb();
   const token = crypto.randomBytes(32).toString("hex");
@@ -59,13 +44,13 @@ export function requireCustomerSession(request: Request) {
   const db = getDb();
   const session = db
     .prepare(
-      `SELECT s.token, s.customer_id, c.id, c.full_name, c.phone, c.email, c.notes, c.bonus_balance, c.total_spent, c.total_orders, c.is_active
+      `SELECT s.token, s.customer_id, c.id, c.full_name, c.phone, c.email, c.bonus_balance, c.total_spent, c.total_orders, c.is_active
        FROM customer_sessions s
        INNER JOIN customers c ON c.id = s.customer_id
-       WHERE s.token = ? AND s.is_active = 1
+       WHERE s.token = ? AND s.is_active = 1 AND s.created_at > ?
        LIMIT 1`
     )
-    .get(token) as
+    .get(token, new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString()) as
     | {
         token: string;
         customer_id: number;
@@ -73,7 +58,6 @@ export function requireCustomerSession(request: Request) {
         full_name: string;
         phone: string;
         email: string;
-        notes: string;
         bonus_balance: number;
         total_spent: number;
         total_orders: number;

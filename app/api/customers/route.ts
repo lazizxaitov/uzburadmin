@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 
 import { getSession } from "@/lib/auth";
 import { getDb, nowIso } from "@/lib/db";
+import { COUNTED_ORDER, CUSTOMER_TOTALS } from "@/lib/order-totals";
 
 export const runtime = "nodejs";
 
@@ -15,20 +16,12 @@ export async function GET() {
   const items = db
     .prepare(`
       SELECT
-        c.*,
-        CASE
-          WHEN COUNT(o.id) > 0 THEN COUNT(o.id)
-          ELSE c.total_orders
-        END as total_orders,
-        CASE
-          WHEN COUNT(o.id) > 0 THEN COALESCE(SUM(o.total), 0)
-          ELSE c.total_spent
-        END as total_spent,
-        MAX(o.created_at) as last_order_at
+        c.id, c.full_name, c.phone, c.email, c.notes,
+        c.bonus_balance, c.is_active, c.created_at, c.updated_at,
+        ${CUSTOMER_TOTALS},
+        MAX(o.created_at) FILTER (WHERE ${COUNTED_ORDER}) AS last_order_at
       FROM customers c
-      LEFT JOIN orders o
-        ON o.customer_phone = c.phone
-       AND o.status != 'cancelled'
+      LEFT JOIN orders o ON o.customer_phone = c.phone
       GROUP BY c.id
       ORDER BY c.created_at DESC
     `)

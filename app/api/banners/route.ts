@@ -43,7 +43,7 @@ export async function POST(request: Request) {
   const requiresUploadedImage = !(bannerType !== "image" && useTargetImage === 1);
 
   if (!titleRu || !titleUz || (requiresUploadedImage && !imageUrl)) {
-    return NextResponse.json({ error: "Missing data" }, { status: 400 });
+    return NextResponse.json({ error: "Укажите названия баннера и загрузите изображение" }, { status: 400 });
   }
   if (bannerType === "products" && targetProductIds.length === 0) {
     return NextResponse.json({ error: "Выберите товары акции" }, { status: 400 });

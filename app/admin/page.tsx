@@ -1,5 +1,6 @@
 "use client";
 
+import { countLabel } from "@/lib/staff-labels";
 import { useEffect, useState } from "react";
 
 import { Card, SectionTitle } from "./_components/ui";
@@ -165,7 +166,7 @@ function TrendList({ items }: { items: TrendPoint[] }) {
               <p className="font-semibold text-[var(--ink)]">{formatDay(item.day)}</p>
               <div className="text-right">
                 <p className="font-bold text-[var(--ink)]">{formatMoney(item.revenue)}</p>
-                <p className="text-xs text-[var(--muted)]">{item.orders} заказов</p>
+                <p className="text-xs text-[var(--muted)]">{countLabel(item.orders, "order")}</p>
               </div>
             </div>
             <div className="h-2 overflow-hidden rounded-full bg-[var(--accent)]">
@@ -192,6 +193,7 @@ function formatDay(value: string) {
   }
 
   return new Intl.DateTimeFormat("ru-RU", {
+    timeZone: "Asia/Tashkent",
     day: "2-digit",
     month: "2-digit",
   }).format(date);

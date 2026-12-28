@@ -21,7 +21,8 @@ export async function GET() {
          o.external_id,
          o.customer_name,
          o.customer_phone,
-         o.status,
+         CASE WHEN o.status = 'cancelled' THEN 'canceled' ELSE o.status END AS status,
+         r.received_at AS cash_received_at,
          o.address_text,
          o.branch_id,
          o.branch_name,
@@ -46,7 +47,7 @@ export async function GET() {
          o.cancel_reason,
          o.created_at,
          o.updated_at
-       FROM orders o
+       FROM orders o LEFT JOIN cash_receipts r ON r.order_id = o.id
        ORDER BY
          CASE o.status
            WHEN 'new' THEN 0

@@ -28,7 +28,7 @@ export async function GET(
   const db = getDb();
   const product = db
     .prepare(
-      `SELECT p.*, c.name_ru as category_name_ru, c.name_uz as category_name_uz
+      `SELECT p.*, c.name_ru as category_name_ru, c.name_uz as category_name_uz, c.is_active AS category_is_active
        FROM products p
        LEFT JOIN categories c ON c.id = p.category_id
        WHERE p.id = ?`
@@ -89,14 +89,17 @@ export async function PUT(
   const priceTextUz = body?.priceTextUz?.toString()?.trim() ?? null;
   const pricingMode = body?.pricingMode === "portion" ? "portion" : "quantity";
   const stock = Number(body?.stock ?? 0);
-  const isActive = body?.isActive === false ? 0 : 1;
+  if (!Number.isSafeInteger(stock) || stock < 0) {
+    return NextResponse.json({ error: "Укажите целый неотрицательный остаток" }, { status: 400 });
+  }
+  const hidden = typeof body?.isActive === "boolean" ? Number(!body.isActive) : null;
   const isPopular = body?.isPopular === true ? 1 : 0;
   const images = Array.isArray(body?.images) ? body.images : [];
   const portionOptions: unknown[] = Array.isArray(body?.portionOptions) ? body.portionOptions : [];
   const modifierGroups = parseModifierGroupsInput(body?.modifierGroups);
 
   if (!titleRu || !titleUz) {
-    return NextResponse.json({ error: "Missing title" }, { status: 400 });
+    return NextResponse.json({ error: "Укажите название товара на обоих языках" }, { status: 400 });
   }
 
   if (pricingMode === "portion" && portionOptions.length === 0) {
@@ -120,11 +123,31 @@ export async function PUT(
   }
   const now = nowIso();
   const update = db.transaction(() => {
+    const previous = db.prepare("SELECT * FROM products WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    if (!previous) return 404;
+    if (body.updatedAt && body.updatedAt !== previous.updated_at) return 409;
+    const remember = db.prepare("INSERT OR IGNORE INTO product_overrides(product_id, field) VALUES (?, ?)");
+    if (previous.poster_id || previous.iiko_id) {
+      const fields = {
+        title_ru: titleRu, title_uz: titleUz,
+        description_title_ru: descriptionTitleRu, description_title_uz: descriptionTitleUz,
+        description_text_ru: descriptionTextRu, description_text_uz: descriptionTextUz,
+      };
+      for (const [field, value] of Object.entries(fields)) {
+        if ((previous[field] ?? "") !== (value ?? "")) remember.run(id, field);
+      }
+      const before = db.prepare("SELECT url FROM product_images WHERE product_id = ? ORDER BY sort_order, id")
+        .pluck().all(id);
+      if (Array.isArray(body.images) && JSON.stringify(before) !== JSON.stringify(images)) {
+        remember.run(id, "images");
+      }
+    }
     db.prepare(
       `UPDATE products
        SET category_id = ?, title_ru = ?, title_uz = ?, description_title_ru = ?, description_title_uz = ?,
            description_text_ru = ?, description_text_uz = ?, price = ?, price_text_ru = ?, price_text_uz = ?,
-           pricing_mode = ?, stock = ?, is_active = ?, is_popular = ?, updated_at = ?
+           pricing_mode = ?, stock = ?, stock_limited = ?, admin_hidden = COALESCE(?, admin_hidden),
+           is_active = source_active AND NOT COALESCE(?, admin_hidden), is_popular = ?, updated_at = ?
        WHERE id = ?`
     ).run(
       categoryId,
@@ -138,28 +161,35 @@ export async function PUT(
       priceTextRu,
       priceTextUz,
       pricingMode,
-      stock,
-      isActive,
+      body.stock == null ? previous.stock : stock,
+      Number(stock > 0 || Number(previous.stock) > 0 || previous.stock_limited === 1),
+      hidden,
+      hidden,
       isPopular,
       now,
       id
     );
 
-    db.prepare("DELETE FROM product_images WHERE product_id = ?").run(id);
-    const insertImage = db.prepare(
-      "INSERT INTO product_images (product_id, url, sort_order) VALUES (?, ?, ?)"
-    );
-    images.forEach((url: string, index: number) => {
-      if (typeof url === "string" && url.trim()) {
-        insertImage.run(id, url.trim(), index);
-      }
-    });
-
-    savePortionOptions(id, portionOptions);
-    saveModifierGroups(id, modifierGroups);
+    if (Array.isArray(body.images)) {
+      db.prepare("DELETE FROM product_images WHERE product_id = ?").run(id);
+      const insertImage = db.prepare(
+        "INSERT INTO product_images (product_id, url, sort_order) VALUES (?, ?, ?)"
+      );
+      images.forEach((url: string, index: number) => {
+        if (typeof url === "string" && url.trim()) {
+          insertImage.run(id, url.trim(), index);
+        }
+      });
+    }
+    if (Array.isArray(body.portionOptions)) savePortionOptions(id, portionOptions);
+    if (Array.isArray(body.modifierGroups)) saveModifierGroups(id, modifierGroups);
+    return 200;
   });
 
-  update();
+  const status = update.immediate();
+  if (status !== 200) {
+    return NextResponse.json({ error: status === 409 ? "Товар изменён. Откройте его заново." : "Товар не найден" }, { status });
+  }
   return NextResponse.json({ ok: true });
 }
 

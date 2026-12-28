@@ -5,6 +5,8 @@ import { maybeAutoSyncPoster } from "@/lib/poster-sync";
 import { maybeAutoSyncIiko } from "@/lib/iiko-sync";
 import { rateLimit, requirePublicApiKey } from "@/lib/public-auth";
 
+import { CATALOG_HEADERS, CATEGORY_ORDER, CATEGORY_FIELDS } from "@/lib/catalog-visibility";
+
 export const runtime = "nodejs";
 
 export async function GET() {
@@ -21,13 +23,13 @@ export async function GET() {
   const db = getDb();
   const items = db
     .prepare(`
-      SELECT c.*, COUNT(p.id) AS product_count
+      SELECT ${CATEGORY_FIELDS}, COUNT(p.id) AS product_count
       FROM categories c
       LEFT JOIN products p ON p.category_id = c.id AND p.is_active = 1
       WHERE c.is_active = 1
       GROUP BY c.id
-      ORDER BY product_count DESC, c.sort_order ASC, c.created_at DESC
+      ORDER BY ${CATEGORY_ORDER}
     `)
     .all();
-  return NextResponse.json({ items });
+  return NextResponse.json({ items }, { headers: CATALOG_HEADERS });
 }

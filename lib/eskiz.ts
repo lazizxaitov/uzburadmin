@@ -146,6 +146,6 @@ export async function testEskizConnection() {
   if (!settings.eskiz_email.trim() || !settings.eskiz_password.trim()) {
     throw new Error("Укажите email и пароль Eskiz");
   }
-  const token = await getEskizToken(settings);
-  return { ok: true, tokenPreview: `${token.slice(0, 8)}...` };
+  await getEskizToken(settings);
+  return { ok: true };
 }

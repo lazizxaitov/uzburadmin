@@ -6,6 +6,27 @@ import { slugify } from "@/lib/slug";
 
 export const runtime = "nodejs";
 
+// A visibility click from an older tab must not overwrite the latest photo or text.
+export async function PATCH(
+  request: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  if (!(await getSession())) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  const id = Number((await params).id);
+  const body = await request.json().catch(() => null);
+  if (!Number.isSafeInteger(id) || id < 1 || typeof body?.isActive !== "boolean") {
+    return NextResponse.json({ error: "Некорректная видимость категории" }, { status: 400 });
+  }
+  const result = getDb().prepare(`
+    UPDATE categories SET admin_hidden = ?, is_active = source_active AND ?, updated_at = ?
+    WHERE id = ?
+  `).run(Number(!body.isActive), Number(body.isActive), nowIso(), id);
+  if (!result.changes) return NextResponse.json({ error: "Not found" }, { status: 404 });
+  return NextResponse.json({ ok: true });
+}
+
 export async function PUT(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -27,11 +48,10 @@ export async function PUT(
   const slugInput = body?.slug?.toString()?.trim();
   const sortOrder =
     body?.sortOrder !== undefined ? Number(body.sortOrder) : undefined;
-  const isActive =
-    body?.isActive !== undefined ? (body.isActive ? 1 : 0) : undefined;
+  const hidden = typeof body?.isActive === "boolean" ? Number(!body.isActive) : null;
 
   if (!nameRu || !nameUz) {
-    return NextResponse.json({ error: "Missing name" }, { status: 400 });
+    return NextResponse.json({ error: "Укажите название категории на обоих языках" }, { status: 400 });
   }
 
   const db = getDb();
@@ -46,26 +66,29 @@ export async function PUT(
     );
   }
 
-  const current = db
-    .prepare("SELECT sort_order, is_active FROM categories WHERE id = ?")
-    .get(id) as { sort_order?: number; is_active?: number } | undefined;
-
   const now = nowIso();
-  db.prepare(
+  const result = db.prepare(
     `UPDATE categories
-     SET name_ru = ?, name_uz = ?, slug = ?, image_url = ?, sort_order = ?, is_active = ?, updated_at = ?
+     SET name_ru = ?, name_uz = ?, slug = ?,
+         image_url = CASE WHEN ? THEN ? ELSE image_url END,
+         sort_order = COALESCE(?, sort_order),
+         admin_hidden = COALESCE(?, admin_hidden),
+         is_active = source_active AND NOT COALESCE(?, admin_hidden), updated_at = ?
      WHERE id = ?`
   ).run(
     nameRu,
     nameUz,
     slug,
+    Number(body.imageUrl !== undefined),
     imageUrl,
-    sortOrder ?? Number(current?.sort_order ?? 0),
-    isActive ?? Number(current?.is_active ?? 1),
+    sortOrder ?? null,
+    hidden,
+    hidden,
     now,
     id
   );
 
+  if (!result.changes) return NextResponse.json({ error: "Not found" }, { status: 404 });
   return NextResponse.json({ ok: true });
 }
 
