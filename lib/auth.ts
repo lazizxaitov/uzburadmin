@@ -41,6 +41,25 @@ function sign(secret: string, role: Role, credential: string, payload: string) {
 }
 
 export async function loginStaff(request: Request, role: Role) {
+  const form = request.headers.get("content-type")?.split(";")[0] === "application/x-www-form-urlencoded";
+  if (!form) return authenticateStaff(request, role, form);
+  const origin = request.headers.get("origin");
+  if (!origin || URL.parse(origin)?.host !== request.headers.get("host")) {
+    return NextResponse.json({ error: "Invalid origin" }, { status: 403 });
+  }
+  const response = await authenticateStaff(request, role, form);
+  const login = role === "admin" ? "/login" : "/cashier/login";
+  const target = role === "admin" ? "/admin" : "/cashier";
+  const headers = new Headers({
+    Location: response.ok ? target : `${login}?error=${response.status}`,
+    "Cache-Control": "no-store",
+  });
+  const cookie = response.headers.get("set-cookie");
+  if (cookie) headers.set("Set-Cookie", cookie);
+  return new Response(null, { status: 303, headers });
+}
+
+async function authenticateStaff(request: Request, role: Role, form: boolean) {
   const limit = await rateLimit(role);
   if (limit) return NextResponse.json({ error: limit.message }, { status: limit.status });
 
@@ -50,7 +69,9 @@ export async function loginStaff(request: Request, role: Role) {
     return NextResponse.json({ error: "Login is not configured" }, { status: 503 });
   }
 
-  const body = await request.json().catch(() => null);
+  const body = form
+    ? await request.formData().then(data => Object.fromEntries(data)).catch(() => null)
+    : await request.json().catch(() => null);
   const password = body?.password;
   if (
     body?.username !== account.username || typeof password !== "string" || !password ||
